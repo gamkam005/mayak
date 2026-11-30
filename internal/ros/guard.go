@@ -208,7 +208,12 @@ func (c *Conn) RemoveUserAddress(id string) error {
 	if err != nil {
 		return err
 	}
-	if len(rows) != 1 || rows[0]["list"] != UserList || !strings.HasPrefix(rows[0]["comment"], CommentPrefix) {
+	if len(rows) != 1 {
+		return fmt.Errorf("%w: удаление чужой записи %s", ErrNotAllowed, id)
+	}
+	own := strings.HasPrefix(rows[0]["comment"], CommentPrefix) ||
+		(rows[0]["dynamic"] == "true" && strings.HasPrefix(rows[0]["comment"], "created for ")) // от нашей FWD-записи
+	if len(rows) != 1 || rows[0]["list"] != UserList || !own {
 		return fmt.Errorf("%w: удаление чужой записи %s", ErrNotAllowed, id)
 	}
 	_, err = c.run("/ip/firewall/address-list/remove", "=.id="+id)

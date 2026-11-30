@@ -178,7 +178,8 @@ func suspect(k ros.Conntrack, stuck int) string {
 		return "сервер не отвечает на подключение"
 	case k.Proto == "udp" && k.DstPort == "443" && k.ReplPkts == 0 && k.OrigPkts >= 3:
 		return "QUIC без ответа"
-	case k.Proto == "tcp" && web && k.OrigBytes >= 400 && k.ReplBytes < 6000 && k.ReplPkts <= 8 && (k.TCPState == "close" || k.TCPState == "time-wait" || k.TCPState == "fin-wait" || k.TCPState == "close-wait" || k.TCPState == "last-ack"):
+	case k.Proto == "tcp" && k.DstPort == "443" && k.OrigBytes >= 400 && k.ReplBytes < 400 && k.ReplPkts <= 3 && (k.TCPState == "close" || k.TCPState == "time-wait" || k.TCPState == "fin-wait" || k.TCPState == "close-wait" || k.TCPState == "last-ack"):
+		// приветствие ушло, а в ответ — только SYN-ACK и сброс: ни ServerHello, ни сертификата
 		return "оборвалось сразу после приветствия (похоже на ТСПУ)"
 	case k.Proto == "tcp" && web && stuck >= 2 && k.ReplBytes >= 12000 && k.ReplBytes <= 30000:
 		return "поток встал на ~16 КБ (заморозка ТСПУ)"
@@ -497,7 +498,7 @@ func firstNonEmpty(a ...string) string {
 	return ""
 }
 
-var pathRank = map[string]int{PathMiss: 0, PathFail: 1, PathBypass: 2, PathMayak: 3, PathDirect: 4, PathTunnel: 5}
+var pathRank = map[string]int{PathFail: 0, PathBypass: 1, PathTunnel: 2, PathMayak: 3, PathDirect: 4, PathMiss: 5}
 
 // Snapshot — лента; опрашивает роутер не чаще раза в 3 с.
 func (f *Feed) Snapshot() FeedSnap {
@@ -546,7 +547,26 @@ func (f *Feed) Snapshot() FeedSnap {
 		return a.Down > b.Down
 	})
 	if len(s.Rows) > 400 {
-		s.Rows = s.Rows[:400]
+		// в большой сети строк «мимо» тысячи: сперва блокировки и всё, что идёт через МАЯК
+		var sus, via, miss []Row
+		for _, r := range s.Rows {
+			switch {
+			case r.Suspect != "":
+				sus = append(sus, r)
+			case r.Path != PathMiss:
+				via = append(via, r)
+			default:
+				miss = append(miss, r)
+			}
+		}
+		if len(sus) > 120 {
+			sus = sus[:120]
+		}
+		if len(via) > 200 {
+			via = via[:200]
+		}
+		out := append(append(sus, via...), miss...)
+		s.Rows = out[:min(400, len(out))]
 	}
 	for _, d := range devs {
 		s.Devices = append(s.Devices, *d)

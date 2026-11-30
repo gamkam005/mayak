@@ -193,6 +193,19 @@ func (r *Router) Sync(routes []Route) (SyncResult, error) {
 			}
 		}
 		for _, e := range have {
+			if n, ok := strings.CutPrefix(e.Comment, "created for "); ok && e.Dynamic {
+				// адрес от FWD-записи «домена с поддоменами»; домен убрали — убираем и его
+				var ds []string
+				for d := range domains {
+					ds = append(ds, d)
+				}
+				if matchDomain(strings.TrimSuffix(n, "."), ds) == "" {
+					if err := c.RemoveUserAddress(e.ID); err == nil {
+						res.Removed++
+					}
+				}
+				continue
+			}
 			if !strings.HasPrefix(e.Comment, ros.CommentPrefix) {
 				continue
 			}

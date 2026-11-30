@@ -131,7 +131,7 @@ func TestFeedClassifies(t *testing.T) {
 	// через МАЯК (dst-nat в контейнер)
 	srv.Put(ct, map[string]string{"protocol": "tcp", "src-address": "192.168.50.10:5000", "dst-address": "104.18.18.125:443", "reply-src-address": "172.17.0.2:8443", "tcp-state": "established", "orig-bytes": "5000", "repl-bytes": "90000", "repl-packets": "70", "orig-packets": "40", "dstnat": "true"})
 	// мимо, оборвалось после приветствия
-	srv.Put(ct, map[string]string{"protocol": "tcp", "src-address": "192.168.50.20:5001", "dst-address": "172.66.0.1:443", "reply-src-address": "172.66.0.1:443", "tcp-state": "close", "orig-bytes": "1800", "repl-bytes": "1200", "repl-packets": "3", "orig-packets": "5"})
+	srv.Put(ct, map[string]string{"protocol": "tcp", "src-address": "192.168.50.20:5001", "dst-address": "172.66.0.1:443", "reply-src-address": "172.66.0.1:443", "tcp-state": "close", "orig-bytes": "1800", "repl-bytes": "120", "repl-packets": "2", "orig-packets": "5"})
 	// мимо, нормальное
 	srv.Put(ct, map[string]string{"protocol": "tcp", "src-address": "192.168.50.20:5002", "dst-address": "87.250.250.242:443", "reply-src-address": "87.250.250.242:443", "tcp-state": "established", "orig-bytes": "9000", "repl-bytes": "800000", "repl-packets": "600", "orig-packets": "300"})
 	// QUIC без ответа

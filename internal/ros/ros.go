@@ -66,8 +66,7 @@ func encodeLen(n int) []byte {
 		n |= 0xC00000
 		return []byte{byte(n >> 16), byte(n >> 8), byte(n)}
 	case n < 0x10000000:
-		n |= 0xE0000000
-		return []byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
+		return []byte{0xE0 | byte(n>>24), byte(n >> 16), byte(n >> 8), byte(n)}
 	default:
 		return []byte{0xF0, byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
 	}

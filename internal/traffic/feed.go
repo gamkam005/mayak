@@ -134,6 +134,7 @@ type Feed struct {
 	rtrAddrs  map[string]bool
 	listsAt   time.Time
 	prevRepl  map[string]int64 // id соединения → repl-bytes на прошлом опросе
+	prevOrig  map[string]int64 // id соединения → orig-bytes на прошлом опросе
 	stuck     map[string]int
 	socks     bool
 	syncMsg   string
@@ -390,7 +391,7 @@ func (f *Feed) poll() {
 			apiOK = true
 			natSeen := false
 			stuck := map[string]int{}
-			prev := map[string]int64{}
+			prev, prevO := map[string]int64{}, map[string]int64{}
 			for _, k := range conns {
 				if !private(k.Src) || !public(k.Dst) || f.skipSrc(k.Src) || (k.Proto != "tcp" && k.Proto != "udp") {
 					continue
@@ -399,7 +400,10 @@ func (f *Feed) poll() {
 					continue
 				}
 				prev[k.ID] = k.ReplBytes
-				if p, ok := f.prevRepl[k.ID]; ok && p == k.ReplBytes && k.TCPState == "established" {
+				prevO[k.ID] = k.OrigBytes
+				// «заморозка»: ответы встали, а клиент продолжает слать (ждёт данных);
+				// простаивающее keep-alive соединение (ни туда, ни обратно) — не блокировка
+				if p, ok := f.prevRepl[k.ID]; ok && p == k.ReplBytes && k.TCPState == "established" && k.OrigBytes > f.prevOrig[k.ID] {
 					stuck[k.ID] = f.stuck[k.ID] + 1
 				}
 				name := f.names[k.Dst]
@@ -431,7 +435,7 @@ func (f *Feed) poll() {
 				}
 				upsert(r)
 			}
-			f.prevRepl, f.stuck = prev, stuck
+			f.prevRepl, f.prevOrig, f.stuck = prev, prevO, stuck
 			// socksify: в МАЯК приходят соединения от самого роутера, dst-nat не видно
 			f.socks = !natSeen && gwFlows > 0
 		}

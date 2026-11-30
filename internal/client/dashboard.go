@@ -13,6 +13,19 @@ import (
 //go:embed web/index.html
 var indexHTML []byte
 
+// Asset — если задано, страница берётся отсюда (файл рядом с программой или в /data/web);
+// nil или пустой ответ — встроенная.
+var Asset func(name string) []byte
+
+func page(name string, def []byte) []byte {
+	if Asset != nil {
+		if b := Asset(name); len(b) > 0 {
+			return b
+		}
+	}
+	return def
+}
+
 // Middleware — обёртка панели (вход по паролю, CSRF); nil = без неё.
 type Middleware func(http.Handler) http.Handler
 
@@ -32,7 +45,7 @@ func (c *Client) ServeDashboard(ctx context.Context, ln net.Listener, speedURL s
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(indexHTML)
+		_, _ = w.Write(page("index.html", indexHTML))
 	})
 	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, c.Snapshot())

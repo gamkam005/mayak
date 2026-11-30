@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -28,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"mayak/internal/redact"
 	"mayak/internal/sub"
 )
 
@@ -37,41 +39,146 @@ var panelHTML []byte
 //go:embed web/login.html
 var loginHTML []byte
 
+// ---------- страницы панели из файлов ----------
+
+// webDirs — где искать свои panel.html / login.html / index.html: -web-dir (MAYAK_WEB_DIR),
+// /data/web (на MikroTik: Files → mayak-data/web), папка web рядом с программой и сама
+// папка программы. Файл читается при каждом открытии страницы: правка панели — это
+// замена файла, без сборки и перезапуска. Нет файла — встроенная страница.
+var webDirs = func() []string { return []string{webDirFlag, "/data/web", besideExe("web"), besideExe("")} }
+
+var webDirFlag string
+
+func webAsset(name string, def []byte) []byte {
+	for _, d := range webDirs() {
+		if d == "" {
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(d, name)); err == nil && len(b) > 0 {
+			return b
+		}
+	}
+	return def
+}
+
+// webOverrides — какие страницы сейчас берутся из файлов (для журнала при старте).
+func webOverrides() []string {
+	var out []string
+	for _, n := range []string{"panel.html", "login.html", "index.html"} {
+		for _, d := range webDirs() {
+			if d == "" {
+				continue
+			}
+			p := filepath.Join(d, n)
+			if fi, err := os.Stat(p); err == nil && fi.Size() > 0 {
+				out = append(out, p)
+				break
+			}
+		}
+	}
+	return out
+}
+
 // ---------- журнал для панели (секреты замазаны) ----------
 
 var linkUserRe = regexp.MustCompile(`(?i)\b(mayak|vless|vmess|trojan|ss|hysteria2|hy2|tuic)://[^\s@"'<>]+@`)
 
 func maskLine(s string) string {
-	return sub.Mask(linkUserRe.ReplaceAllString(s, "${1}://***@"))
+	return redact.String(sub.Mask(linkUserRe.ReplaceAllString(s, "${1}://***@")))
 }
 
 // logRing — последние строки журнала; всё, что пишется, сначала замазывается
 // и уходит дальше (stderr → журнал RouterOS/OpenWrt).
+//
+// Пачки одинаковых строк (например, «сервер … выпал при перепроверке» по десятку
+// узлов в одну секунду) склеиваются: первая строка пишется, следующие такие же в
+// течение dupWindow считаются, и потом выходит одна строка «… повторилось ещё N раз».
 type logRing struct {
 	mu    sync.Mutex
 	out   io.Writer
 	lines []string
 	max   int
 	part  string
+
+	lastKey  string
+	lastLine string
+	lastT    time.Time
+	dups     int
+	flushT   *time.Timer
+	now      func() time.Time
 }
 
-func newLogRing(out io.Writer, max int) *logRing { return &logRing{out: out, max: max} }
+const dupWindow = 10 * time.Second
+
+func newLogRing(out io.Writer, max int) *logRing {
+	return &logRing{out: out, max: max, now: time.Now}
+}
+
+var logPrefixRe = regexp.MustCompile(`^mayak \d{4}/\d\d/\d\d \d\d:\d\d:\d\d `)
+var digitsRe = regexp.MustCompile(`\d+`)
+
+// dupKey — строка без времени, без пояснения в скобках и без чисел.
+func dupKey(ln string) string {
+	k := logPrefixRe.ReplaceAllString(ln, "")
+	if i := strings.Index(k, " ("); i > 0 {
+		k = k[:i]
+	}
+	return digitsRe.ReplaceAllString(k, "#")
+}
+
+func (l *logRing) emit(ln string) {
+	if l.out != nil {
+		_, _ = io.WriteString(l.out, ln+"\n")
+	}
+	l.lines = append(l.lines, ln)
+	if over := len(l.lines) - l.max; over > 0 {
+		l.lines = append([]string(nil), l.lines[over:]...)
+	}
+}
+
+// flushDups — итог по склеенным строкам (под l.mu).
+func (l *logRing) flushDups() {
+	if l.dups == 0 {
+		return
+	}
+	msg := logPrefixRe.ReplaceAllString(l.lastLine, "")
+	if len([]rune(msg)) > 90 {
+		msg = string([]rune(msg)[:90]) + "…"
+	}
+	pre := ""
+	if m := logPrefixRe.FindString(l.lastLine); m != "" {
+		pre = "mayak " + l.now().Format("2006/01/02 15:04:05") + " "
+	}
+	l.emit(fmt.Sprintf("%s(повторилось ещё %d раз: %s)", pre, l.dups, msg))
+	l.dups = 0
+}
 
 func (l *logRing) Write(b []byte) (int, error) {
 	s := maskLine(string(b))
-	if l.out != nil {
-		_, _ = io.WriteString(l.out, s)
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	s = l.part + s
 	parts := strings.Split(s, "\n")
 	l.part = parts[len(parts)-1]
+	now := l.now()
 	for _, ln := range parts[:len(parts)-1] {
-		l.lines = append(l.lines, ln)
-	}
-	if over := len(l.lines) - l.max; over > 0 {
-		l.lines = append([]string(nil), l.lines[over:]...)
+		k := dupKey(ln)
+		if k != "" && k == l.lastKey && now.Sub(l.lastT) < dupWindow {
+			l.dups++
+			l.lastT, l.lastLine = now, ln
+			if l.flushT == nil {
+				l.flushT = time.AfterFunc(dupWindow, func() {
+					l.mu.Lock()
+					l.flushDups()
+					l.lastKey, l.flushT = "", nil
+					l.mu.Unlock()
+				})
+			}
+			continue
+		}
+		l.flushDups()
+		l.emit(ln)
+		l.lastKey, l.lastLine, l.lastT = k, ln, now
 	}
 	return len(b), nil
 }
@@ -352,7 +459,7 @@ func (a *uiAuth) login(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(loginHTML)
+		_, _ = w.Write(webAsset("login.html", loginHTML))
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -640,7 +747,7 @@ func panelAPI(subsPath string, extra []string, def sub.Config, ring *logRing, ap
 		"/panel": func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
-			_, _ = w.Write(panelHTML)
+			_, _ = w.Write(webAsset("panel.html", panelHTML))
 		},
 		"/api/log": func(w http.ResponseWriter, r *http.Request) {
 			n := 500
@@ -727,5 +834,76 @@ func panelAPI(subsPath string, extra []string, def sub.Config, ring *logRing, ap
 			}
 			writeJS(w, http.StatusOK, map[string]any{"ok": true})
 		},
+	}
+}
+
+// ---------- HTTPS панели с подсказкой для http:// ----------
+
+// httpsListener — панель по HTTPS; если на тот же порт пришёл обычный HTTP
+// (набрали http://…), отвечает переадресацией на https://, а не мусором.
+type httpsListener struct {
+	net.Listener
+	tc    *tls.Config
+	conns chan net.Conn
+	errs  chan error
+}
+
+func newHTTPSListener(ln net.Listener, tc *tls.Config) net.Listener {
+	l := &httpsListener{Listener: ln, tc: tc, conns: make(chan net.Conn), errs: make(chan error, 1)}
+	go l.loop()
+	return l
+}
+
+func (l *httpsListener) loop() {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			l.errs <- err
+			return
+		}
+		go l.sniff(c)
+	}
+}
+
+type peekedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (p *peekedConn) Read(b []byte) (int, error) { return p.r.Read(b) }
+
+func (l *httpsListener) sniff(c net.Conn) {
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	br := bufio.NewReader(c)
+	first, err := br.Peek(1)
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	_ = c.SetReadDeadline(time.Time{})
+	if first[0] == 0x16 {
+		l.conns <- tls.Server(&peekedConn{Conn: c, r: br}, l.tc)
+		return
+	}
+	defer c.Close()
+	host := ""
+	if req, err := http.ReadRequest(br); err == nil {
+		host = req.Host
+	}
+	if host == "" {
+		host = c.LocalAddr().String()
+	}
+	loc := "https://" + host + "/"
+	body := "Панель МАЯК работает по HTTPS: " + loc + "\n"
+	fmt.Fprintf(c, "HTTP/1.1 301 Moved Permanently\r\nLocation: %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", loc, len(body), body)
+}
+
+func (l *httpsListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case err := <-l.errs:
+		l.errs <- err
+		return nil, err
 	}
 }

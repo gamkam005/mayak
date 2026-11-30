@@ -17,6 +17,7 @@ import (
 	"mayak/internal/asn"
 	"mayak/internal/client"
 	"mayak/internal/desync"
+	"mayak/internal/redact"
 	"mayak/internal/route"
 	"mayak/internal/sub"
 )
@@ -131,6 +132,9 @@ func (ch *chain) ownIP(ctx context.Context) string {
 	ips, err := ch.lookup(ctx, h)
 	if err != nil || len(ips) == 0 {
 		return ""
+	}
+	for _, ip := range ips {
+		redact.Add(ip.String())
 	}
 	for _, ip := range ips {
 		if ip.To4() != nil {

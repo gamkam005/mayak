@@ -35,6 +35,7 @@ type Config struct {
 	Freeze         time.Duration     // 0 = не ловить заморозку посреди TLS-записи
 	TunnelHosts    []string          // всегда туннель (суффиксы доменов, IP, CIDR)
 	DirectHosts    []string          // всегда напрямую
+	SafeHosts      []string          // доп. сайты, где нельзя приёмы fake/oob (к DefaultSafeHosts)
 	Lookup         func(ctx context.Context, host string) ([]net.IP, error)
 	Tunnel         func(conn net.Conn, target string) // nil = туннеля нет
 	Logf           func(format string, args ...any)
@@ -52,6 +53,35 @@ var DefaultTunnelHosts = []string{
 	"2001:67c:4e8::/48", "2001:b28:f23d::/48", "2001:b28:f23f::/48",
 }
 
+// DefaultSafeHosts — сайты, у которых узлы стоят прямо в сети провайдера (Google Global
+// Cache и т. п.), ближе, чем TTL фейка. Приёмы fake (фейк с малым TTL доходит до сервера)
+// и oob (лишний «срочный» байт попадает в поток) там портят рукопожатие: ServerHello
+// приходит, а браузер потом пишет «bad record mac». Для них — только split/disorder/tlsrec.
+var DefaultSafeHosts = []string{
+	"google.com", "google.ru", "gstatic.com", "googleapis.com", "gvt1.com", "gvt2.com", "gvt3.com",
+	"googleusercontent.com", "ggpht.com", "youtube.com", "googlevideo.com", "ytimg.com", "youtu.be",
+	"1e100.net", "doubleclick.net", "googlesyndication.com", "google-analytics.com", "googletagmanager.com",
+	"withgoogle.com", "gmail.com", "android.com", "googleadservices.com",
+}
+
+// riskyMethod — приёмы, которые при близком сервере могут испортить поток.
+func riskyMethod(m string) bool { return m == "fake" || m == "oob" }
+
+// safeOnly — список без рискованных приёмов (если пусто — tlsrec+split).
+func safeOnly(sts []desync.Strategy) []desync.Strategy {
+	var out []desync.Strategy
+	for _, st := range sts {
+		if !riskyMethod(st.Method) {
+			out = append(out, st)
+		}
+	}
+	if len(out) == 0 {
+		st, _ := desync.ParseStrategy("tlsrec+split")
+		out = []desync.Strategy{st}
+	}
+	return out
+}
+
 // Российские зоны: напрямую и без хитростей (им туннель только вредит).
 var plainSuffixes = []string{"ru", "su", "xn--p1ai", "yandex.net", "yandex.com", "vk.com", "userapi.com", "mail.ru", "max.ru"}
 
@@ -61,6 +91,7 @@ type entry struct {
 	okUntil  time.Time
 	ok, fail int
 	last     string
+	broken   []time.Time // недавние «оборвал сразу после рукопожатия»
 }
 
 type Router struct {
@@ -69,9 +100,10 @@ type Router struct {
 	cache  map[string]*entry
 	tun    []matcher
 	dir    []matcher
+	safe   []matcher
 	strats atomic.Pointer[[]desync.Strategy]
 
-	nDirect, nFallback, nTunnel, nFail, nFreeze atomic.Int64
+	nDirect, nFallback, nTunnel, nFail, nFreeze, nBroken atomic.Int64
 }
 
 func New(cfg Config) *Router {
@@ -115,6 +147,7 @@ func New(cfg Config) *Router {
 	r.SetStrategies(cfg.Strategies)
 	r.tun = parseMatchers(cfg.TunnelHosts)
 	r.dir = parseMatchers(cfg.DirectHosts)
+	r.safe = parseMatchers(append(append([]string{}, DefaultSafeHosts...), cfg.SafeHosts...))
 	return r
 }
 
@@ -338,6 +371,7 @@ func (r *Router) Handle(conn net.Conn, target string) {
 		r.direct(conn, host, port, first, desync.Strategy{Method: "none"}, false)
 		return
 	}
+	sts = r.stratsFor(sts, name, host)
 	r.mu.Lock()
 	e := r.entry(name)
 	idx := e.strat % len(sts)
@@ -363,7 +397,7 @@ func (r *Router) Handle(conn net.Conn, target string) {
 			if rep.Note != "" {
 				r.cfg.Logf("route %s: %s (%s)", name, st, rep.Note)
 			}
-			r.pipe(conn, up, resp, name, rep.Plan.Proto == "tls")
+			r.pipe(conn, up, resp, name, rep.Plan.Proto == "tls", st.String())
 			return
 		}
 		r.cfg.Logf("route %s: напрямую (%s) не вышло за %d мс: %v", name, st, time.Since(t0).Milliseconds(), err)
@@ -547,14 +581,79 @@ func (r *Router) direct(conn net.Conn, host, port string, first []byte, st desyn
 		}
 	}
 	r.nDirect.Add(1)
-	r.pipe(conn, up, nil, host, false)
+	r.pipe(conn, up, nil, host, false, "")
+}
+
+// stratsFor — приёмы для сайта: у «близких» (Google и т. п.) без fake/oob.
+func (r *Router) stratsFor(sts []desync.Strategy, names ...string) []desync.Strategy {
+	if match(r.safe, names...) {
+		return safeOnly(sts)
+	}
+	return sts
+}
+
+// clientClose — что было со стороны приложения после первого пакета.
+type clientClose struct {
+	Bytes     int64         // байт от приложения после первого пакета
+	FirstByte int           // первый байт этих данных (-1 — данных не было)
+	ClosedBy  bool          // приложение закрыло первым
+	After     time.Duration // через сколько после начала закрыло
+	Down      int64         // байт от сервера
+}
+
+// brokenHandshake — похоже, что браузер оборвал TLS сразу после рукопожатия, потому что
+// поток испорчен (bad record mac / decrypt error). Открытый alert (тип 0x15) — точно;
+// иначе: приложение само закрыло меньше чем за 2 с, прислав не больше 80 байт (CCS +
+// зашифрованный alert, но не Finished + запрос) и получив меньше 16 КБ.
+func brokenHandshake(c clientClose) bool {
+	if c.FirstByte == 0x15 {
+		return true
+	}
+	return c.ClosedBy && c.Bytes > 0 && c.Bytes <= 80 && c.After < 2*time.Second && c.Down < 16<<10
+}
+
+// noteBroken — сайт с порченым рукопожатием: открытый alert сразу, иначе 2 раза за 10 минут →
+// приём сбрасывается, сайт на FailTTL идёт через туннель.
+func (r *Router) noteBroken(name, st string, c clientClose) {
+	r.mu.Lock()
+	e := r.entry(name)
+	now := time.Now()
+	keep := e.broken[:0]
+	for _, t := range e.broken {
+		if now.Sub(t) < 10*time.Minute {
+			keep = append(keep, t)
+		}
+	}
+	e.broken = append(keep, now)
+	trip := c.FirstByte == 0x15 || len(e.broken) >= 2
+	if trip {
+		e.broken = nil
+		e.okUntil = time.Time{}
+		e.strat++
+		e.fail++
+		e.last = "порча после рукопожатия (" + st + ") — туннель"
+		if r.cfg.Tunnel != nil {
+			e.tunnel = now.Add(r.cfg.FailTTL)
+		}
+	}
+	r.mu.Unlock()
+	if trip {
+		r.nBroken.Add(1)
+		r.cfg.Logf("route %s: браузер оборвал TLS сразу после рукопожатия (приём %s, %d Б от приложения) — приём сброшен, дальше %s",
+			name, st, c.Bytes, map[bool]string{true: "через туннель", false: "следующий приём"}[r.cfg.Tunnel != nil])
+	}
 }
 
 // pipe связывает приложение и сервер. Если включено Freeze, следит за
 // TLS-записями вниз: поток, замерший посреди записи, — признак «заморозки»
 // ТСПУ; тогда сайт уходит в туннель (новые соединения), а это — рвётся,
 // чтобы приложение быстро переподключилось.
-func (r *Router) pipe(conn net.Conn, up *net.TCPConn, resp []byte, name string, tlsProto bool) {
+func (r *Router) pipe(conn net.Conn, up *net.TCPConn, resp []byte, name string, tlsProto bool, st string) {
+	start := time.Now()
+	var cc clientClose
+	cc.FirstByte = -1
+	var ccMu sync.Mutex
+	var down int64
 	var fr *freezeWatch
 	if tlsProto && r.cfg.Freeze > 0 && r.cfg.Tunnel != nil && r.cfg.Mode == ModeAuto {
 		fr = &freezeWatch{}
@@ -596,14 +695,39 @@ func (r *Router) pipe(conn net.Conn, up *net.TCPConn, resp []byte, name string, 
 			}
 		}()
 	}
+	upDone := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(up, conn)
+		defer close(upDone)
+		b := make([]byte, 32<<10)
+		for {
+			n, err := conn.Read(b)
+			if n > 0 {
+				ccMu.Lock()
+				if cc.FirstByte < 0 {
+					cc.FirstByte = int(b[0])
+				}
+				cc.Bytes += int64(n)
+				ccMu.Unlock()
+				if _, werr := up.Write(b[:n]); werr != nil {
+					break
+				}
+			}
+			if err != nil {
+				ccMu.Lock()
+				if errors.Is(err, io.EOF) {
+					cc.ClosedBy, cc.After = true, time.Since(start)
+				}
+				ccMu.Unlock()
+				break
+			}
+		}
 		_ = up.CloseWrite()
 	}()
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := up.Read(buf)
 		if n > 0 {
+			down += int64(n)
 			if fr != nil {
 				fr.feed(buf[:n])
 			}
@@ -616,6 +740,20 @@ func (r *Router) pipe(conn net.Conn, up *net.TCPConn, resp []byte, name string, 
 		}
 	}
 	close(done)
+	if tlsProto && st != "" {
+		select {
+		case <-upDone:
+		case <-time.After(200 * time.Millisecond):
+		}
+		ccMu.Lock()
+		c := cc
+		ccMu.Unlock()
+		c.Down = down + int64(len(resp))
+		// закрыл ли браузер раньше сервера: сервер закрыл — после конца upDone быть не могло
+		if brokenHandshake(c) {
+			r.noteBroken(name, st, c)
+		}
+	}
 	if fr != nil || r.cfg.Debug.Load() {
 		r.dbg("%s: соединение закрыто", name)
 	}
@@ -685,12 +823,13 @@ type Snapshot struct {
 	Tunnel     int64      `json:"tunnel"`
 	Failed     int64      `json:"failed"`
 	Freezes    int64      `json:"freezes"`
+	Broken     int64      `json:"broken_handshakes"`
 	Hosts      []HostInfo `json:"hosts"`
 }
 
 func (r *Router) Snapshot() Snapshot {
 	sts := r.Strategies()
-	s := Snapshot{Mode: r.cfg.Mode, Direct: r.nDirect.Load(), Fallback: r.nFallback.Load(), Tunnel: r.nTunnel.Load(), Failed: r.nFail.Load(), Freezes: r.nFreeze.Load()}
+	s := Snapshot{Mode: r.cfg.Mode, Direct: r.nDirect.Load(), Fallback: r.nFallback.Load(), Tunnel: r.nTunnel.Load(), Failed: r.nFail.Load(), Freezes: r.nFreeze.Load(), Broken: r.nBroken.Load()}
 	for _, st := range sts {
 		s.Strategies = append(s.Strategies, st.String())
 	}
@@ -704,7 +843,8 @@ func (r *Router) Snapshot() Snapshot {
 		case now.Before(e.okUntil):
 			p = "direct"
 		}
-		s.Hosts = append(s.Hosts, HostInfo{Host: h, Path: p, OK: e.ok, Fail: e.fail, Last: e.last, Strat: sts[e.strat%len(sts)].String()})
+		hs := r.stratsFor(sts, h)
+		s.Hosts = append(s.Hosts, HostInfo{Host: h, Path: p, OK: e.ok, Fail: e.fail, Last: e.last, Strat: hs[e.strat%len(hs)].String()})
 	}
 	r.mu.Unlock()
 	sort.Slice(s.Hosts, func(i, j int) bool { return s.Hosts[i].OK+s.Hosts[i].Fail > s.Hosts[j].OK+s.Hosts[j].Fail })

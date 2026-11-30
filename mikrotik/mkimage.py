@@ -71,6 +71,9 @@ def main():
             "Entrypoint": ["/mayak", "client"],
             "Env": ENV,
             "WorkingDir": "/data",
+            # Healthcheck в образ НЕ кладём: у «healthy» контейнера RouterOS снимает флаг running,
+            # и скрипты вида [/container get … running] (failover) сочтут МАЯК упавшим.
+            # Проверка живости по желанию: /mayak health (TCP к 127.0.0.1:8443).
             "ExposedPorts": {"1080/tcp": {}, "9090/tcp": {}},
             "Volumes": {"/data": {}},
             "Labels": {"org.opencontainers.image.source": "https://github.com/gamkam005/mayak",

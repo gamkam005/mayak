@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
@@ -23,6 +22,7 @@ import (
 
 	"mayak/internal/desync"
 	"mayak/internal/protocol"
+	"mayak/internal/redact"
 	"mayak/internal/route"
 	"mayak/internal/sub"
 	"mayak/internal/update"
@@ -42,6 +42,9 @@ func debugHandler(dbg *atomic.Bool, logger *log.Logger) http.HandlerFunc {
 	}
 }
 
+// safeHostsList — значение -safe-hosts (задаётся до buildRouter).
+var safeHostsList string
+
 func buildRouter(mode, strat string, timeout, freeze time.Duration, tun, dir, doh string, tunnel func(net.Conn, string), logf func(string, ...any), dbg *atomic.Bool) (*route.Router, error) {
 	switch mode {
 	case route.ModeAuto, route.ModeDirect, route.ModeTunnel:
@@ -56,6 +59,7 @@ func buildRouter(mode, strat string, timeout, freeze time.Duration, tun, dir, do
 		Mode: mode, Strategies: sts, Timeout: timeout, Freeze: freeze,
 		TunnelHosts: append(append([]string{}, route.DefaultTunnelHosts...), route.ReadList(tun, os.ReadFile)...),
 		DirectHosts: route.ReadList(dir, os.ReadFile),
+		SafeHosts:   route.ReadList(safeHostsList, os.ReadFile),
 		Tunnel:      tunnel, Logf: logf, Debug: dbg,
 	}
 	if doh != "" && doh != "off" {
@@ -84,6 +88,7 @@ func runClient(args []string, auto bool) int {
 	freeze := fs.Duration("freeze", 8*time.Second, "auto: поток напрямую замер посреди TLS-записи дольше этого — сайт уходит в туннель (0 = выкл)")
 	tunHosts := fs.String("tunnel-hosts", "", "доп. сайты только через туннель: a.com,b.org,1.2.3.0/24 или @файл")
 	dirHosts := fs.String("direct-hosts", "", "сайты всегда напрямую: a.com,b.org или @файл")
+	safeHosts := fs.String("safe-hosts", "", "доп. сайты без приёмов fake/oob (узлы рядом, как у Google): a.com или @файл")
 	debug := fs.Bool("debug", false, "диагностический журнал маршрутизатора: каждое решение, приёмы, тайминги (вкл/выкл на лету: POST /api/debug?on=1|0)")
 	doh := fs.String("doh", "1.1.1.1,8.8.8.8,9.9.9.9", "DNS для прямого пути: DoH-серверы по IP; off = системный DNS")
 	subsMode := fs.String("subs", "off", "запасной вход из бесплатных подписок: off | reserve (если сервер МАЯК недоступен) | always (всегда через подписки)")
@@ -103,7 +108,9 @@ func runClient(args []string, auto bool) int {
 	subHonor := fs.Bool("sub-honor", true, "слушать заголовок подписки profile-update-interval: качать так часто, как она просит, но не чаще 15m (поле honor_update_interval)")
 	uiPass := fs.String("ui-pass", "", "пароль панели (или @файл); без него на адресе не localhost пароль создаётся сам и пишется в файл")
 	uiPassFile := fs.String("ui-pass-file", "", "файл с паролем панели (по умолчанию /etc/mayak/ui.pass, если есть)")
-	uiTLS := fs.Bool("ui-tls", false, "панель по HTTPS с самоподписанным сертификатом (создаётся рядом с файлом пароля)")
+	uiTLS := fs.Bool("ui-tls", false, "панель по HTTPS с самоподписанным сертификатом (создаётся рядом с файлом пароля); по умолчанию включено, если панель слушает не localhost; -ui-tls=false — выключить")
+	fs.StringVar(&webDirFlag, "web-dir", "", "папка со своими panel.html/login.html/index.html (иначе /data/web, папка web рядом с программой, встроенные)")
+	showServer := fs.Bool("show-server", false, "показывать адрес и SNI своего сервера в журнале и панели (по умолчанию замазаны)")
 	sysproxy := fs.Bool("sysproxy", false, "Windows: включить системный прокси на время работы (при выходе вернуть как было)")
 	if args != nil {
 		_ = fs.Parse(args)
@@ -182,11 +189,14 @@ func runClient(args []string, auto bool) int {
 		if *verbose {
 			opt.Log = logger
 		}
+		redact.SetEnabled(!*showServer)
+		redact.Add(opt.Server, opt.SNI)
 		if c, err = client.New(opt); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			pause(auto)
 			return 2
 		}
+		redact.Add(c.Snapshot().SNI, c.ServerAddr())
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -224,6 +234,7 @@ func runClient(args []string, auto bool) int {
 	}
 	var rt *route.Router
 	if *routeMode != route.ModeTunnel {
+		safeHostsList = *safeHosts
 		if rt, err = buildRouter(*routeMode, *strat, *dTimeout, *freeze, *tunHosts, *dirHosts, *doh, tunnel, logf, dbg); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			pause(auto)
@@ -318,6 +329,9 @@ func runClient(args []string, auto bool) int {
 			logger.Printf("перенаправление: приём dst-nat на %s (цель из SNI/Host)", rl.Addr())
 		}
 	}
+	if *ui != "" && !flagSet(fs, "ui-tls") && !isLoopbackBind(*ui) {
+		*uiTLS = true
+	}
 	if *ui != "" {
 		pass, perr := uiPassword(*uiPass, *uiPassFile, *ui, logger.Printf)
 		ul, err := net.Listen("tcp", *ui)
@@ -338,21 +352,26 @@ func runClient(args []string, auto bool) int {
 				if tc, err := uiTLSConfig(dir, logger.Printf); err != nil {
 					logger.Printf("панель: HTTPS не включился (%v) — работаю по HTTP", err)
 				} else {
-					ul, scheme = tls.NewListener(ul, tc), "https"
+					ul, scheme = newHTTPSListener(ul, tc), "https"
 				}
 			}
+			client.Asset = func(n string) []byte { return webAsset(n, nil) }
+			if ov := webOverrides(); len(ov) > 0 {
+				logger.Printf("панель: свои страницы из файлов: %s", strings.Join(ov, ", "))
+			}
 			auth := newUIAuth(pass, scheme == "https")
+			wrap := func(h http.Handler) http.Handler { return auth.Wrap(redact.Middleware(h)) }
 			if !auth.on && !isLoopbackBind(*ui) {
 				logger.Printf("панель: ВНИМАНИЕ — без пароля на %s", *ui)
 			}
 			if c != nil {
-				go func() { _ = c.ServeDashboard(ctx, ul, *speed, auth.Wrap) }()
+				go func() { _ = c.ServeDashboard(ctx, ul, *speed, wrap) }()
 			} else {
 				snap := func() any { return map[string]string{"mode": route.ModeTunnel} }
 				if rt != nil {
 					snap = func() any { return rt.Snapshot() }
 				}
-				go func() { _ = client.ServeMini(ctx, ul, snap, handlers, auth.Wrap) }()
+				go func() { _ = client.ServeMini(ctx, ul, snap, handlers, wrap) }()
 			}
 			url := scheme + "://" + ul.Addr().String() + "/"
 			logger.Printf("панель: %s", url)

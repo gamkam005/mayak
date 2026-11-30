@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -288,5 +291,81 @@ func TestValidateBudget(t *testing.T) {
 		if (err == nil) != c.ok {
 			t.Errorf("budget %d: %v", c.b, err)
 		}
+	}
+}
+
+func TestLogRingCollapsesDuplicates(t *testing.T) {
+	var out bytes.Buffer
+	l := newLogRing(&out, 50)
+	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	l.now = func() time.Time { return now }
+	for i := 0; i < 12; i++ {
+		_, _ = io.WriteString(l, fmt.Sprintf("mayak 2026/11/30 10:00:%02d подписки: сервер X выпал при перепроверке (ошибка %d)\n", i%60, i))
+	}
+	_, _ = io.WriteString(l, "mayak 2026/11/30 10:00:20 другое\n")
+	lines := l.Lines(0)
+	if len(lines) != 3 {
+		t.Fatalf("ждали 3 строки (первая, итог, другая): %q", lines)
+	}
+	if !strings.Contains(lines[1], "повторилось ещё 11 раз") {
+		t.Fatalf("итог: %s", lines[1])
+	}
+	if strings.Count(out.String(), "\n") != 3 {
+		t.Fatalf("в журнал роутера ушло: %q", out.String())
+	}
+	now = now.Add(time.Minute)
+	_, _ = io.WriteString(l, "mayak 2026/11/30 10:01:20 другое\n")
+	if n := len(l.Lines(0)); n != 4 {
+		t.Fatalf("после окна такая же строка пишется снова, строк %d", n)
+	}
+}
+
+func TestWebAssetOverride(t *testing.T) {
+	dir := t.TempDir()
+	old := webDirs
+	webDirs = func() []string { return []string{dir} }
+	defer func() { webDirs = old }()
+	if got := webAsset("panel.html", []byte("встроенная")); string(got) != "встроенная" {
+		t.Fatalf("без файла — встроенная: %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "panel.html"), []byte("своя"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := webAsset("panel.html", []byte("встроенная")); string(got) != "своя" {
+		t.Fatalf("файл рядом — своя: %q", got)
+	}
+}
+
+func TestHTTPSListenerRedirectsPlainHTTP(t *testing.T) {
+	tc, err := uiTLSConfig(t.TempDir(), func(string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := newHTTPSListener(raw, tc)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	cl := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	r, err := cl.Get("http://" + raw.Addr().String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if r.StatusCode != 301 || !strings.HasPrefix(r.Header.Get("Location"), "https://") {
+		t.Fatalf("http:// → %d %q", r.StatusCode, r.Header.Get("Location"))
+	}
+	tcl := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	r, err = tcl.Get("https://" + raw.Addr().String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if string(b) != "ok" {
+		t.Fatalf("https: %q", b)
 	}
 }

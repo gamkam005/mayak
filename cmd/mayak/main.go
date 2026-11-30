@@ -3,12 +3,15 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
+	"time"
+	_ "time/tzdata" // часовые пояса внутри программы: TZ=Europe/Moscow работает и в пустом контейнере
 
 	"mayak/internal/update"
 )
 
-var version = "0.3.5"
+var version = "0.3.6"
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `МАЯК %s — мозаичный туннель
@@ -43,6 +46,19 @@ func main() {
 		os.Exit(runUpdate(os.Args[2:]))
 	case "sign":
 		os.Exit(runSign(os.Args[2:]))
+	case "health":
+		// для healthcheck контейнера: жив ли приём перенаправления
+		addr := "127.0.0.1:8443"
+		if len(os.Args) > 2 {
+			addr = os.Args[2]
+		}
+		c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "health:", err)
+			os.Exit(1)
+		}
+		_ = c.Close()
+		os.Exit(0)
 	case "keygen":
 		os.Exit(runKeygen())
 	case "version", "-v", "--version":

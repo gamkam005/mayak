@@ -13,7 +13,7 @@ import (
 // Link — содержимое ссылки mayak://секрет@хост:порт?sni=..&pin=..&fp=..&mode=..&budget=..#имя
 type Link struct {
 	Secret, Server, SNI, Pin, FP, Mode, Name string
-	Budget                                 int
+	Budget                                   int
 }
 
 func ParseLink(s string) (Link, error) {

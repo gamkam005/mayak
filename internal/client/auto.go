@@ -11,10 +11,10 @@ import (
 
 // FreezeResult — итог проверки «заморозки» на одном TLS-соединении.
 type FreezeResult struct {
-	Bytes    int64         `json:"bytes"`     // сколько байт TCP пришло
-	Body     int64         `json:"body"`      // сколько байт тела
-	Target   int64         `json:"target"`    // сколько хотели получить
-	Frozen   bool          `json:"frozen"`    // поток замер
+	Bytes    int64         `json:"bytes"`  // сколько байт TCP пришло
+	Body     int64         `json:"body"`   // сколько байт тела
+	Target   int64         `json:"target"` // сколько хотели получить
+	Frozen   bool          `json:"frozen"` // поток замер
 	Duration time.Duration `json:"duration_ns"`
 	Err      string        `json:"err,omitempty"`
 	At       time.Time     `json:"at"`

@@ -95,13 +95,15 @@ type entry struct {
 }
 
 type Router struct {
-	cfg    Config
-	mu     sync.Mutex
-	cache  map[string]*entry
-	tun    []matcher
-	dir    []matcher
-	safe   []matcher
-	strats atomic.Pointer[[]desync.Strategy]
+	cfg     Config
+	mu      sync.Mutex
+	cache   map[string]*entry
+	tun     []matcher
+	dir     []matcher
+	safe    []matcher
+	strats  atomic.Pointer[[]desync.Strategy]
+	userTun atomic.Pointer[[]matcher]
+	flows   flowLog
 
 	nDirect, nFallback, nTunnel, nFail, nFreeze, nBroken atomic.Int64
 }
@@ -332,13 +334,19 @@ func (r *Router) Handle(conn net.Conn, target string) {
 		_ = conn.Close()
 		return
 	}
-	if r.cfg.Mode == ModeTunnel || (r.cfg.Mode == ModeAuto && match(r.tun, host)) {
-		r.dbg("%s → туннель (%s)", target, map[bool]string{true: "режим tunnel", false: "в списке блокировок по IP"}[r.cfg.Mode == ModeTunnel])
+	fl := r.flows.start(conn, host, port)
+	defer r.flows.end(fl)
+	conn = &countConn{Conn: conn, f: fl}
+	tunHit, tunWhy := r.isTunnel(host)
+	if r.cfg.Mode == ModeTunnel || (r.cfg.Mode == ModeAuto && tunHit) {
+		r.dbg("%s → туннель (%s)", target, map[bool]string{true: "режим tunnel", false: tunWhy}[r.cfg.Mode == ModeTunnel])
+		fl.set("tunnel", map[bool]string{true: "режим tunnel", false: tunWhy}[r.cfg.Mode == ModeTunnel], "")
 		r.tunnel(conn, target, nil, "")
 		return
 	}
 	if isLocal(host) {
 		r.dbg("%s → напрямую без хитростей (локальный адрес)", target)
+		fl.set("direct", "локальный адрес", "")
 		r.direct(conn, host, port, nil, desync.Strategy{Method: "none"}, false)
 		return
 	}
@@ -347,6 +355,7 @@ func (r *Router) Handle(conn net.Conn, target string) {
 		left := time.Until(e.tunnel).Round(time.Second)
 		r.mu.Unlock()
 		r.dbg("%s → туннель (запомнено, ещё %s)", target, left)
+		fl.set("tunnel", "напрямую не открылся раньше", "")
 		r.tunnel(conn, target, nil, "")
 		return
 	}
@@ -360,14 +369,17 @@ func (r *Router) Handle(conn net.Conn, target string) {
 		}
 	}
 	r.dbg("%s: первый пакет %d Б, имя %q", target, len(first), name)
-	if r.cfg.Mode == ModeAuto && match(r.tun, name, host) {
-		r.dbg("%s → туннель (%s в списке блокировок по IP)", target, name)
+	fl.name(name)
+	if hit, why := r.isTunnel(name, host); r.cfg.Mode == ModeAuto && hit {
+		r.dbg("%s → туннель (%s: %s)", target, name, why)
+		fl.set("tunnel", why, "")
 		r.tunnel(conn, target, first, name)
 		return
 	}
 	forced := match(r.dir, name, host)
 	if isPlain(name) {
 		r.dbg("%s → напрямую без хитростей (российская зона)", name)
+		fl.set("direct", "российская зона", "")
 		r.direct(conn, host, port, first, desync.Strategy{Method: "none"}, false)
 		return
 	}
@@ -394,6 +406,11 @@ func (r *Router) Handle(conn net.Conn, target string) {
 			e.last = "direct " + st.String()
 			r.mu.Unlock()
 			r.nDirect.Add(1)
+			if st.Method == "none" {
+				fl.set("direct", "", st.String())
+			} else {
+				fl.set("bypass", "", st.String())
+			}
 			if rep.Note != "" {
 				r.cfg.Logf("route %s: %s (%s)", name, st, rep.Note)
 			}
@@ -418,11 +435,13 @@ func (r *Router) Handle(conn net.Conn, target string) {
 	}
 	if r.cfg.Tunnel != nil && r.cfg.Mode == ModeAuto && !forced {
 		r.dbg("%s → откат в туннель", name)
+		fl.set("tunnel", "напрямую не открылся", "")
 		r.nFallback.Add(1)
 		r.tunnel(conn, target, first, name)
 		return
 	}
 	r.dbg("%s: не открылся ни одним приёмом, соединение закрыто", name)
+	fl.set("fail", "не открылся ни одним приёмом", "")
 	r.nFail.Add(1)
 	_ = conn.Close()
 }

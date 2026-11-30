@@ -111,6 +111,12 @@ func runClient(args []string, auto bool) int {
 	uiTLS := fs.Bool("ui-tls", false, "панель по HTTPS с самоподписанным сертификатом (создаётся рядом с файлом пароля); по умолчанию включено, если панель слушает не localhost; -ui-tls=false — выключить")
 	fs.StringVar(&webDirFlag, "web-dir", "", "папка со своими panel.html/login.html/index.html (иначе /data/web, папка web рядом с программой, встроенные)")
 	showServer := fs.Bool("show-server", false, "показывать адрес и SNI своего сервера в журнале и панели (по умолчанию замазаны)")
+	var tro trafficOpts
+	fs.StringVar(&tro.API, "router-api", "auto", "вкладка «Трафик»: API RouterOS (порт 8728) — auto (шлюз контейнера, если есть файл пароля) | host:port | off")
+	fs.StringVar(&tro.User, "router-api-user", "mayak-api", "пользователь API роутера")
+	fs.StringVar(&tro.PassFile, "router-api-pass-file", "/data/mayak-api.pass", "файл с паролем API роутера (пароль не берётся из окружения и не пишется в журнал)")
+	fs.StringVar(&tro.FWD, "router-dns-fwd", "auto", "«домен с поддоменами»: auto — FWD-запись на первый DNS роутера, если не включён общий DoH | off — только адреса из DNS-кэша роутера | first — FWD всегда | IP — FWD на этот DNS")
+	fs.StringVar(&tro.Routes, "user-routes", "", "файл «Моих добавлений» (по умолчанию /data/user-routes.json)")
 	sysproxy := fs.Bool("sysproxy", false, "Windows: включить системный прокси на время работы (при выходе вернуть как было)")
 	if args != nil {
 		_ = fs.Parse(args)
@@ -290,6 +296,9 @@ func runClient(args []string, auto bool) int {
 	handlers := subsAPI(ch, rt, *subFile, extraSubs, *speed, defCfg, logger)
 	handlers["/api/debug"] = debugHandler(dbg, logger)
 	for p, h := range panelAPI(*subFile, extraSubs, defCfg, ring, func() error { applySubsFile(ch, *subFile, extraSubs, defCfg); return nil }) {
+		handlers[p] = h
+	}
+	for p, h := range setupTraffic(tro, rt, logger.Printf) {
 		handlers[p] = h
 	}
 

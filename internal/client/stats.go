@@ -155,7 +155,7 @@ func (c *Client) Snapshot() Snapshot {
 		ConnClosed: s.connN, ConnMax: s.connMax, LastErr: s.lastErr, Targets: targets,
 		Samples: append([]sample(nil), s.samples...), Events: c.events.list(),
 		RecentConns: append([]int64(nil), s.recent...),
-		Uptime: int64(time.Since(startTime).Seconds()),
+		Uptime:      int64(time.Since(startTime).Seconds()),
 	}
 	if s.connN > 0 {
 		snap.ConnAvg = s.connSum / s.connN

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>МАЯК — серверы и подписки</title>
+<title>МАЯК — трафик, серверы и подписки</title>
 <style>
 :root{--bg:#0b1020;--card:#141d36;--line:#24304f;--fg:#e6ebf7;--mut:#8a96b3;--acc:#ffb83d;--ok:#3ddc97;--bad:#ff5d73;--warn:#ffcc66;--blue:#59a6ff}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
@@ -28,13 +28,59 @@ textarea{min-height:110px;resize:vertical}label.ch{display:flex;gap:8px;align-it
 pre#log{white-space:pre-wrap;word-break:break-word;font:12px ui-monospace,Consolas,monospace;color:#c8d2ea;max-height:70vh;overflow:auto;margin:0}
 #msg{position:fixed;right:16px;bottom:16px;max-width:420px;padding:10px 14px;border-radius:10px;display:none;z-index:9}
 .scroll{overflow:auto;max-height:70vh}
+/* ---- Трафик ---- */
+.tbar{position:sticky;top:0;z-index:5;background:var(--bg);padding:6px 0 8px;display:grid;grid-template-columns:1fr auto;gap:6px}
+.tbar input,.tbar select{padding:7px 9px;font:14px system-ui,sans-serif}
+.tbar .tg{display:flex;gap:6px;flex-wrap:wrap;grid-column:1/-1}
+.chip{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:999px;padding:4px 10px;font:12px system-ui,sans-serif;cursor:pointer;white-space:nowrap}
+.chip.on{border-color:var(--acc);background:#3a2a07;color:var(--acc)}
+.tstat{font-size:12px;color:var(--mut);margin:2px 0 8px;line-height:1.35}
+.tstat b{color:var(--fg);font-weight:600}
+.fl{list-style:none;margin:0;padding:0}
+.fl li{border-top:1px solid var(--line);padding:7px 2px;cursor:pointer}
+.fl li.sus{background:linear-gradient(90deg,#3d1220 0,transparent 70%)}
+.fl li.old{opacity:.55}
+.l1{display:flex;align-items:center;gap:6px;min-width:0}
+.l1 .h{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.l1 .h small{color:var(--mut);font-weight:400}
+.l1 .sz{font-variant-numeric:tabular-nums;color:var(--mut);font-size:12px;white-space:nowrap}
+.l2{font-size:12px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
+.l2 .sx{color:var(--bad)}
+.pb{font:700 11px system-ui,sans-serif;border-radius:6px;padding:2px 6px;white-space:nowrap}
+.p-tunnel{background:#123d2c;color:var(--ok)}.p-bypass{background:#10284a;color:var(--blue)}.p-mayak,.p-direct{background:#1f2d4f;color:#aac4ff}
+.p-miss{background:#2a2f3d;color:#c9d1e6}.p-fail{background:#3d1220;color:var(--bad)}
+.fa{display:none;gap:6px;flex-wrap:wrap;margin-top:7px}.fl li.open .fa{display:flex}
+.fa .btn{padding:7px 10px;font-size:13px}
+.mine{color:var(--acc);font-size:12px}
+.my li{display:flex;align-items:center;gap:8px;border-top:1px solid var(--line);padding:6px 2px}
+.my li span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width:520px){header{padding:8px 10px}nav{padding:6px 10px;gap:4px}nav button{padding:6px 9px}main{padding:0 10px 20px}.card{padding:10px}}
 </style></head><body>
-<header><b>🗼 МАЯК</b><span class="mut">серверы и подписки</span><div class="sp"></div>
+<header><b>🗼 МАЯК</b><span class="mut">трафик, серверы, подписки</span><div class="sp"></div>
  <button class="btn" id="back" hidden onclick="Mayak.home()">← В приложение</button>
  <a class="btn" href="/" id="dash" hidden>Панель туннеля</a>
  <button class="btn" id="logout" hidden onclick="logout()">Выйти</button></header>
-<nav><button data-t="nodes" class="on">Узлы</button><button data-t="subs">Подписки</button><button data-t="cfg">Настройки</button><button data-t="log">Лог</button></nav>
+<nav><button data-t="traffic">Трафик</button><button data-t="nodes" class="on">Узлы</button><button data-t="subs">Подписки</button><button data-t="cfg">Настройки</button><button data-t="log">Лог</button></nav>
 <main>
+<section id="t-traffic">
+ <div class="tbar">
+  <input type="text" id="tq" placeholder="поиск: сайт, IP, устройство" autocomplete="off" autocapitalize="off">
+  <button class="btn" id="tpause" onclick="tPause()">⏸</button>
+  <div class="tg">
+   <select id="tdev" style="width:auto;max-width:48%"><option value="">все устройства</option></select>
+   <span class="chip" data-f="miss">мимо</span><span class="chip" data-f="sus">⚠ блокировка?</span><span class="chip" data-f="via">через МАЯК</span>
+  </div>
+ </div>
+ <div class="tstat" id="tstat">загрузка…</div>
+ <ul class="fl" id="tfeed"></ul>
+ <div class="card" style="margin-top:12px">
+  <h3>Мои добавления <span class="mut" id="tmyn" style="font-weight:400"></span></h3>
+  <div class="row" style="flex-wrap:nowrap"><input type="text" id="tadd" placeholder="домен или IP: example.com, 1.2.3.4" autocomplete="off" autocapitalize="off">
+   <button class="btn pri" onclick="tAddManual()">Через МАЯК</button></div>
+  <div class="hint">Домен идёт вместе с поддоменами. Хранится в МАЯКе (/data/user-routes.json), на роутере — список <b>mayak-user</b>; обновление mayak-dst его не трогает.</div>
+  <ul class="my fl" id="tmy"></ul>
+ </div>
+</section>
 <section id="t-nodes" class="on">
  <div id="notice" class="notice" hidden></div>
  <div class="card"><div class="kv" id="sum"></div>
@@ -124,8 +170,55 @@ function render(){if(!snap)return;const p=snap.pool,a=p.active,mm={off:'выкл
   <td>${esc(Object.entries(s.mix||{}).map(([k,v])=>k+' '+v).join(', '))}</td><td>${ago(s.fetched)}</td><td>раз в ${esc(dur(s.refresh))}${s.update_hours?` <span class="mut">(подписка просит раз в ${s.update_hours} ч)</span>`:''}</td><td class="err" title="${esc(s.err)}">${esc(s.err)}</td></tr>`).join('')||'<tr><td colspan="6" class="mut">нет включённых подписок</td></tr>';
  if(cfg)effText()}
 async function speed(id,b){b.disabled=true;b.textContent='…';try{const r=await api('/api/subs/speed?id='+id,{method:'POST'});const j=await r.json();const d=j.dl||{};msg(j.ok?(`${(ST[d.class]||['',''])[1]}: ${kb(d.bytes)}, ${j.mbps.toFixed(1)} Мбит/с`+(d.stalled?`, встал через ${(d.stall_ms/1000).toFixed(1)} с`:'')):('не вышло: '+(j.err||'')),j.ok&&d.class!=='frozen')}catch(e){msg(String(e.message||e))}b.disabled=false;b.textContent='⚡';tick()}
+
+// ---------- Трафик ----------
+let T=null,tPaused=false,tOpen='',tF={miss:false,sus:false,via:false};
+const PATH={tunnel:'туннель',bypass:'обход',mayak:'МАЯК',direct:'МАЯК·прямо',miss:'мимо',fail:'сбой'};
+const SL2=new Set(['co.uk','com.ru','net.ru','org.ru','msk.ru','spb.ru','com.ua','co.jp','com.br','com.au','com.tr','co.kr','com.cn','ya.ru']);
+function baseDom(h){if(!h||/^[\d.:]+$/.test(h))return'';const p=h.split('.');if(p.length<=2)return h;const l2=p.slice(-2).join('.');return SL2.has(l2)?p.slice(-3).join('.'):l2}
+function tPause(){tPaused=!tPaused;$('tpause').textContent=tPaused?'▶':'⏸';$('tpause').classList.toggle('pri',tPaused);if(!tPaused)loadTraffic()}
+document.querySelectorAll('#t-traffic .chip').forEach(c=>c.onclick=()=>{const f=c.dataset.f;tF[f]=!tF[f];c.classList.toggle('on',tF[f]);renderTraffic()});
+$('tq').oninput=()=>renderTraffic();$('tdev').onchange=()=>renderTraffic();
+async function loadTraffic(){if(tPaused)return;try{const r=await api('/api/traffic');if(r.ok){T=await r.json();renderTraffic()}}catch(e){}}
+function myRoute(r){const h=(r.host||'').toLowerCase();return (T.routes||[]).find(m=>m.kind==='domain'?(h&&(h===m.value||h.endsWith('.'+m.value))):(m.value===r.ip||(m.value.includes('/')&&inCidr(r.ip,m.value))))}
+function inCidr(ip,c){try{const[n,b]=c.split('/');const v=x=>x.split('.').reduce((a,o)=>a*256+(+o),0);const m=b==0?0:2**32-2**(32-b);return Math.floor(v(ip)/2**(32-b))===Math.floor(v(n)/2**(32-b))}catch(e){return false}}
+function devName(ip){const d=(T?.devices||[]).find(x=>x.ip===ip);return d&&d.name?d.name:ip}
+function renderTraffic(){if(!T)return;const a=T.api||{};
+ const ds=$('tdev'),cur=ds.value;ds.innerHTML='<option value="">все устройства</option>'+(T.devices||[]).map(d=>`<option value="${esc(d.ip)}">${esc(d.name?d.name+' · '+d.ip:d.ip)} (${d.n})</option>`).join('');ds.value=cur;
+ const q=$('tq').value.trim().toLowerCase();
+ let rows=T.rows||[];const cnt={via:0,miss:0,sus:0};rows.forEach(r=>{if(r.path==='miss')cnt.miss++;else cnt.via++;if(r.suspect)cnt.sus++});
+ rows=rows.filter(r=>(!cur||r.client===cur)&&(!tF.miss||r.path==='miss')&&(!tF.sus||r.suspect)&&(!tF.via||r.path!=='miss')&&
+  (!q||[r.host,r.ip,r.client,r.client_name,r.owner].some(x=>(x||'').toLowerCase().includes(q))));
+ let st=a.on?(a.ok?`роутер <b>${esc(a.identity||'')}</b> на связи`:`<span class="bad">${/invalid user|password|i\/o timeout|refused|no route/i.test(a.err||'')?'API роутера ещё не включён: импортируйте на роутере mayak-traffic-api.rsc (пока видно только то, что идёт через МАЯК)':'роутер не отвечает: '+esc(a.err||'')}</span>`):
+  'API роутера не настроен — видно только то, что прошло <b>через МАЯК</b>. Чтобы видеть и «мимо», выполните на роутере mayak-traffic-api.rsc.';
+ st+=` · через МАЯК <b>${cnt.via}</b> · мимо <b>${cnt.miss}</b>`+(cnt.sus?` · <span class="bad">⚠ ${cnt.sus}</span>`:'')+(a.socksify?' · socksify':'')+(a.sync?' · '+esc(a.sync):'')+(tPaused?' · <b>пауза</b>':'');
+ $('tstat').innerHTML=st;
+ $('tfeed').innerHTML=rows.slice(0,250).map(r=>{const name=r.host||r.ip;const bd=baseDom(r.host);const k=esc(r.key);
+  const who=r.client_name||r.client;const meta=[esc(who),r.host&&r.ip?esc(r.ip):'',r.owner?esc(r.owner):'',r.n>1?r.n+' соед.':'',r.why?esc(r.why):''].filter(Boolean).join(' · ');
+  return `<li class="${r.suspect?'sus':''} ${r.live?'':'old'} ${tOpen===r.key?'open':''}" data-k="${k}">
+  <div class="l1"><span class="pb p-${esc(r.path)}">${PATH[r.path]||esc(r.path)}</span><span class="h">${esc(name)}<small>${r.port&&r.port!=='443'?':'+esc(r.port):''}${r.proto==='udp'?' udp':''}</small></span>${r.mine?'<span class="mine">★</span>':''}<span class="sz">↓${kb(r.down)}</span></div>
+  <div class="l2">${r.suspect?`<span class="sx">⚠ ${esc(r.suspect)}</span> · `:''}${meta}</div>
+  <div class="fa">${bd?`<button class="btn pri" data-a="dom" data-v="${esc(bd)}">${esc(bd)} и поддомены → МАЯК</button>`:''}${r.ip?`<button class="btn" data-a="ip" data-v="${esc(r.ip)}">только ${esc(r.ip)}</button>`:''}
+   ${r.mine?(()=>{const m=myRoute(r);return m?`<button class="btn" data-a="rmk" data-kind="${esc(m.kind)}" data-v="${esc(m.value)}">убрать ${esc(m.value)}</button>`:''})():''}<button class="btn" data-a="cp" data-v="${esc(r.host||r.ip)}">копировать</button></div></li>`}).join('')||
+  `<li class="mut" style="cursor:default">${(T.rows||[]).length?'ничего не подходит под фильтр':'соединений пока нет — откройте сайт на телефоне'}</li>`;
+ const my=T.routes||[];$('tmyn').textContent=my.length?'('+my.length+')':'';
+ $('tmy').innerHTML=my.map(m=>`<li><span>${m.kind==='domain'?'🌐 '+esc(m.value)+' <span class="mut">и поддомены</span>':'# '+esc(m.value)}${m.note?' <span class="mut">· '+esc(m.note)+'</span>':''}</span><button class="btn sm" data-a="rmk" data-kind="${esc(m.kind)}" data-v="${esc(m.value)}">убрать</button></li>`).join('')||'<li class="mut">пока пусто</li>'}
+$('tfeed').onclick=e=>{const b=e.target.closest('button');const li=e.target.closest('li[data-k]');if(!li)return;
+ if(!b){tOpen=tOpen===li.dataset.k?'':li.dataset.k;renderTraffic();return}
+ const r=(T.rows||[]).find(x=>x.key===li.dataset.k)||{};const note=(r.client_name||r.client||'')+(r.host&&r.ip?' · '+r.ip:'');const v=b.dataset.v;
+ if(b.dataset.a==='dom')tRoute('add','domain',v,note);else if(b.dataset.a==='ip')tRoute('add','ip',v,note);
+ else if(b.dataset.a==='rmk')tRoute('remove',b.dataset.kind,v);
+ else if(b.dataset.a==='cp')navigator.clipboard?.writeText(v).then(()=>msg('скопировано: '+v,true),()=>msg(v,true))};
+$('tmy').onclick=e=>{const b=e.target.closest('button[data-a=rmk]');if(b)tRoute('remove',b.dataset.kind,b.dataset.v)};
+$('tadd').onkeydown=e=>{if(e.key==='Enter')tAddManual()};
+function tAddManual(){const v=$('tadd').value.trim();if(!v)return;tRoute('add','',v,'вручную').then(ok=>{if(ok)$('tadd').value=''})}
+async function tRoute(op,kind,value,note){try{const r=await api('/api/traffic/route',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,kind,value,note:note||''})});
+ const j=await r.json().catch(()=>({}));if(!r.ok||!j.ok){msg(j.err||('ошибка '+r.status));return false}
+ msg(op==='add'?`через МАЯК: ${j.route.value}${j.route.kind==='domain'?' и поддомены':''}`+(j.router?'':' (только внутри МАЯКа — API роутера не настроен)'):(j.found?'убрано: '+value:'не найдено'),true);
+ if(T){T.routes=j.routes||T.routes}tOpen='';renderTraffic();setTimeout(loadTraffic,800);return true}catch(e){msg(String(e.message||e));return false}}
 let tickN=0;
-async function tick(){try{if(tab==='nodes'||tab==='subs'){const r=await api('/api/subs?all=1');if(r.ok){snap=await r.json();render()}}
+async function tick(){try{if(tab==='traffic'){await loadTraffic();return}
+ if(tab==='nodes'||tab==='subs'){const r=await api('/api/subs?all=1');if(r.ok){snap=await r.json();render()}}
  if(tab==='nodes'&&(tickN++%3===0)){api('/api/own').then(r=>r.json()).then(renderOwn).catch(()=>{});api('/api/subs/history?n=40').then(r=>r.json()).then(renderHist).catch(()=>{})}
  if(tab==='log'&&$('follow').checked){const r=await api('/api/log?n=500');if(r.ok){const j=await r.json();const l=$('log');const bottom=l.scrollTop+l.clientHeight>=l.scrollHeight-20;l.textContent=(j.lines||[]).join('\n');if(bottom)l.scrollTop=l.scrollHeight}}}catch(e){}}
 function renderOwn(o){const el=$('own');if(!o||!o.present){el.hidden=true;return}el.hidden=false;const pr=o.probe,a=o.as||{};

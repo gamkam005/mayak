@@ -92,9 +92,9 @@ type session struct {
 	strm map[uint32]*stream
 
 	// вверх: сборка байтового потока по смещениям X-Off
-	upR   *protocol.Reasm
-	upFP  protocol.FrameParser
-	upMu  sync.Mutex // сериализует применение
+	upR  *protocol.Reasm
+	upFP protocol.FrameParser
+	upMu sync.Mutex // сериализует применение
 
 	// вниз
 	downQ    []protocol.Frame // ещё не отправленные кадры

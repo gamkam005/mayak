@@ -11,7 +11,7 @@ import (
 	"mayak/internal/update"
 )
 
-var version = "0.3.9"
+var version = "0.3.10"
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `МАЯК %s — мозаичный туннель

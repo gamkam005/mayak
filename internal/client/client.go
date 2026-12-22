@@ -658,12 +658,14 @@ func (c *Client) dispatch(f protocol.Frame) {
 }
 
 // resetSession — начать новую сессию (все текущие потоки рвутся).
-// Если expectedGen != 0 и сессия уже сменилась (например, запоздал HTTP 409 от старого поколения),
-// сброс игнорируется (H-07).
+// Если сессия уже сменилась (например, запоздал HTTP 409 от старого поколения, включая gen==0),
+// сброс игнорируется (HIGH-03). Захват dmu → mu совпадает с порядком в deliver() (HIGH-04).
 func (c *Client) resetSession(expectedGen uint64, why string) {
+	c.dmu.Lock()
 	c.mu.Lock()
-	if expectedGen != 0 && c.gen != expectedGen {
+	if c.gen != expectedGen {
 		c.mu.Unlock()
+		c.dmu.Unlock()
 		return
 	}
 	old := c.streams
@@ -673,11 +675,10 @@ func (c *Client) resetSession(expectedGen uint64, why string) {
 	c.upQ = nil
 	c.upSize = 0
 	c.upOff = 0
-	c.cond.Broadcast()
-	c.mu.Unlock()
-	c.dmu.Lock()
 	c.downR = protocol.NewReasm()
 	c.downFP = protocol.FrameParser{}
+	c.cond.Broadcast()
+	c.mu.Unlock()
 	c.dmu.Unlock()
 	for _, st := range old {
 		c.reset(st, false)

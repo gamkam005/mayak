@@ -91,9 +91,9 @@ func (p *Pool) verify(id string, n *Node, cause error) {
 	r := &Result{ID: id, Checked: time.Now()}
 	p.probeNode(ctx, n, r, 1, true) // ровно 2 запроса (и 2 загрузки, если первая встала)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	delete(p.verifying, id)
 	if p.nodes[id] == nil {
+		p.mu.Unlock()
 		return
 	}
 	p.verified[id] = time.Now()
@@ -112,7 +112,9 @@ func (p *Pool) verify(id string, n *Node, cause error) {
 		if r.Status == StatusFrozen {
 			p.rankLocked() // замороженный уходит в конец, трафик — на рабочий
 		}
-		p.saveLocked()
+		snap := p.snapshotSaveLocked()
+		p.mu.Unlock()
+		p.writeSave(snap)
 		return
 	}
 	if old == nil {
@@ -132,8 +134,11 @@ func (p *Pool) verify(id string, n *Node, cause error) {
 		p.dropSelectedLocked(fmt.Sprintf("выбранный вручную сервер %s не отвечает (%s)", p.label(id), r.Err))
 	}
 	p.rankLocked()
-	p.saveLocked()
-	if len(p.alive) < 3 {
+	snap := p.snapshotSaveLocked()
+	needKick := len(p.alive) < 3
+	p.mu.Unlock()
+	p.writeSave(snap)
+	if needKick {
 		select {
 		case p.kick <- struct{}{}:
 		default:
@@ -178,8 +183,9 @@ func (p *Pool) Handle(conn net.Conn, target string) {
 		p.Kick()
 		return
 	}
-	// H-04: управляемый контекст на всё соединение, idle-таймаут и ограниченное
-	// ожидание второй стороны после EOF, чтобы обрыв WAN не вешал горутины и FD.
+	// HIGH-01 / HIGH-02: общий таймер простоя по активности обоих направлений +
+	// независимый сторож, закрывающий оба соединения и отменяющий ctx (не полагаясь на
+	// пустые SetDeadline внутри Xray cnc.Connection).
 	const (
 		handleIdleTimeout = 5 * time.Minute
 		halfCloseGrace    = 5 * time.Second
@@ -192,30 +198,7 @@ func (p *Pool) Handle(conn net.Conn, target string) {
 		return
 	}
 	defer up.Close()
-	var got int64
-	var wg sync.WaitGroup
-	var upClosing, connClosing atomic.Bool
-	closeAfter := func(c net.Conn, flag *atomic.Bool) {
-		flag.Store(true)
-		_ = c.SetReadDeadline(time.Now().Add(halfCloseGrace))
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, _ = copyIdle(up, conn, handleIdleTimeout, halfCloseGrace, &connClosing)
-		if cw, ok := up.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-		closeAfter(up, &upClosing)
-	}()
-	got, err = copyIdle(conn, up, handleIdleTimeout, halfCloseGrace, &upClosing)
-	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	} else {
-		_ = conn.Close()
-	}
-	closeAfter(conn, &connClosing)
-	wg.Wait()
+	got, err := relayConn(conn, up, cancel, handleIdleTimeout, halfCloseGrace)
 	if got > 0 {
 		p.good(id)
 	} else {
@@ -241,6 +224,7 @@ func (p *Pool) Run(ctx context.Context, firstDelay time.Duration) {
 	p.mu.Lock()
 	p.rankLocked()
 	fresh := len(p.alive) > 0 && time.Since(p.lastFull) < p.Config().Recheck
+	haveNodes := len(p.nodes) > 0
 	p.mu.Unlock()
 	if !fresh {
 		select {
@@ -249,7 +233,7 @@ func (p *Pool) Run(ctx context.Context, firstDelay time.Duration) {
 		case <-time.After(firstDelay):
 		case <-p.kick:
 		}
-		_ = p.check(ctx, false, true)
+		_ = p.check(ctx, false, haveNodes)
 	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -305,8 +289,9 @@ func (p *Pool) Select(id string) {
 	} else {
 		p.opt.Logf("подписки: автовыбор сервера")
 	}
-	p.saveLocked()
+	snap := p.snapshotSaveLocked()
 	p.mu.Unlock()
+	p.writeSave(snap)
 }
 
 // Pin — закрепить сервер: проверяется всегда и стоит первым среди живых.
@@ -318,8 +303,9 @@ func (p *Pool) Pin(id string, on bool) {
 		delete(p.pinned, id)
 	}
 	p.rankLocked()
-	p.saveLocked()
+	snap := p.snapshotSaveLocked()
 	p.mu.Unlock()
+	p.writeSave(snap)
 }
 
 // Speed — замер скорости через сервер id (по кнопке): загрузка до 3 МБ одним
@@ -376,8 +362,9 @@ func (p *Pool) SpeedTest(ctx context.Context, id, url string, target int64) (DL,
 		p.rankLocked()
 	}
 	p.addHistLocked(HistEntry{DL: d, Node: id, Name: n.Name, IP: ip, ASN: in.ASN, Kind: "button"})
-	p.saveLocked()
+	snap := p.snapshotSaveLocked()
 	p.mu.Unlock()
+	p.writeSave(snap)
 	return d, nil
 }
 
@@ -504,21 +491,87 @@ func (p *Pool) Links() []string {
 	return out
 }
 
-// copyIdle — копирует поток с обновлением дедлайна простоя при каждом прогрессе.
-func copyIdle(dst, src net.Conn, idle, grace time.Duration, closing *atomic.Bool) (int64, error) {
+// relayConn проксирует conn <-> up с общим таймером простоя (HIGH-02) и
+// независимым сторожем завершения, который отменяет ctx и закрывает оба соединения
+// без опоры на SetDeadline у Xray cnc.Connection (HIGH-01).
+func relayConn(conn, up net.Conn, cancel context.CancelFunc, idle, grace time.Duration) (int64, error) {
+	var lastAct atomic.Int64
+	lastAct.Store(time.Now().UnixNano())
+	var halfAt atomic.Int64
+
+	done := make(chan struct{})
+	wdDone := make(chan struct{})
+	go func() {
+		defer close(wdDone)
+		step := min(idle/4, grace/2)
+		if step < 25*time.Millisecond {
+			step = 25 * time.Millisecond
+		}
+		if step > time.Second {
+			step = time.Second
+		}
+		tk := time.NewTicker(step)
+		defer tk.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-tk.C:
+				if h := halfAt.Load(); h != 0 && now.Sub(time.Unix(0, h)) >= grace {
+					if cancel != nil {
+						cancel()
+					}
+					_ = up.Close()
+					_ = conn.Close()
+					return
+				}
+				if now.Sub(time.Unix(0, lastAct.Load())) >= idle {
+					if cancel != nil {
+						cancel()
+					}
+					_ = up.Close()
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = copyTrack(up, conn, &lastAct)
+		if cw, ok := up.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		halfAt.CompareAndSwap(0, time.Now().UnixNano())
+	}()
+	got, err := copyTrack(conn, up, &lastAct)
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	} else {
+		_ = conn.Close()
+	}
+	halfAt.CompareAndSwap(0, time.Now().UnixNano())
+	wg.Wait()
+	close(done)
+	<-wdDone
+	return got, err
+}
+
+func copyTrack(dst, src net.Conn, lastAct *atomic.Int64) (int64, error) {
 	buf := make([]byte, 32<<10)
 	var total int64
 	for {
-		d := idle
-		if closing != nil && closing.Load() {
-			d = grace
-		}
-		_ = src.SetReadDeadline(time.Now().Add(d))
 		n, rerr := src.Read(buf)
 		if n > 0 {
-			_ = dst.SetWriteDeadline(time.Now().Add(idle))
+			lastAct.Store(time.Now().UnixNano())
 			w, werr := dst.Write(buf[:n])
-			total += int64(w)
+			if w > 0 {
+				lastAct.Store(time.Now().UnixNano())
+				total += int64(w)
+			}
 			if werr != nil {
 				return total, werr
 			}

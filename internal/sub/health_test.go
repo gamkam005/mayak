@@ -267,9 +267,7 @@ func TestUpdateIntervalHeader(t *testing.T) {
 	if got := p.srcRefresh(id); got != time.Hour {
 		t.Fatalf("период %s, нужен 1h из заголовка", got)
 	}
-	p.mu.Lock()
-	p.saveLocked()
-	p.mu.Unlock()
+	p.save()
 	snap := p.Snapshot()
 	if snap.Sources[0].UpdateHours != 1 || snap.Sources[0].Refresh != "1h0m0s" {
 		t.Errorf("в панели: %+v", snap.Sources[0])

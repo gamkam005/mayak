@@ -113,6 +113,10 @@ type Pool struct {
 	dlFn      func(ctx context.Context, n *Node, target int64) DL // тесты: вместо загрузки через ядро
 	hist      []HistEntry                                         // история тестов загрузки
 	histDirty bool
+	histGen   uint64
+	rebuildMu sync.Mutex    // сериализует rebuild() между Reload() и Check() (MEDIUM-02)
+	reloadRev atomic.Uint64 // поколение конфигурации подписок (MEDIUM-02)
+	saveMu    sync.Mutex    // сериализует запись state.json/freeze-history.json вне p.mu (MEDIUM-04)
 }
 
 type persisted struct {
@@ -239,6 +243,7 @@ func (p *Pool) Reload(list []Source, links string) {
 		}
 	}
 	p.opt.Links = links
+	p.reloadRev.Add(1)
 	p.cleanRemovedSourcesLocked()
 	p.mu.Unlock()
 	p.cleanOrphanCacheFiles()
@@ -284,10 +289,19 @@ func (p *Pool) load() {
 	}
 }
 
-func (p *Pool) saveLocked() {
+type saveSnapshot struct {
+	stateFile  string
+	stateBytes []byte
+	histFile   string
+	histBytes  []byte
+	histGen    uint64
+}
+
+// snapshotSaveLocked готовит JSON-снимок состояния под p.mu без дискового ввода-вывода (MEDIUM-04).
+func (p *Pool) snapshotSaveLocked() saveSnapshot {
 	f := p.path("state.json")
 	if f == "" {
-		return
+		return saveSnapshot{}
 	}
 	st := persisted{Selected: p.selected, Results: map[string]*Result{}, Alive: p.alive, LastFull: p.lastFull, Intervals: map[string]float64{}}
 	for id, d := range p.ivl {
@@ -301,23 +315,52 @@ func (p *Pool) saveLocked() {
 			st.Results[id] = r
 		}
 	}
+	var snap saveSnapshot
 	if b, err := json.Marshal(st); err == nil {
-		if err := writeFileAtomic(f, b); err != nil && p.opt.Logf != nil {
-			p.opt.Logf("подписки: не удалось сохранить state.json: %v", err)
-		}
+		snap.stateFile, snap.stateBytes = f, b
 	}
 	if p.histDirty {
 		h := p.path("freeze-history.json")
 		if b, err := json.Marshal(p.hist); err == nil {
-			if err := writeFileAtomic(h, b); err != nil {
-				if p.opt.Logf != nil {
-					p.opt.Logf("подписки: не удалось сохранить freeze-history.json: %v", err)
-				}
-			} else {
-				p.histDirty = false
-			}
+			snap.histFile, snap.histBytes, snap.histGen = h, b, p.histGen
 		}
 	}
+	return snap
+}
+
+// writeSave записывает снимок на диск вне p.mu под отдельным saveMu (MEDIUM-04).
+func (p *Pool) writeSave(snap saveSnapshot) {
+	if snap.stateFile == "" && snap.histFile == "" {
+		return
+	}
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	if snap.stateFile != "" {
+		if err := writeFileAtomic(snap.stateFile, snap.stateBytes); err != nil && p.opt.Logf != nil {
+			p.opt.Logf("подписки: не удалось сохранить state.json: %v", err)
+		}
+	}
+	if snap.histFile != "" {
+		if err := writeFileAtomic(snap.histFile, snap.histBytes); err != nil {
+			if p.opt.Logf != nil {
+				p.opt.Logf("подписки: не удалось сохранить freeze-history.json: %v", err)
+			}
+		} else {
+			p.mu.Lock()
+			if p.histGen == snap.histGen {
+				p.histDirty = false
+			}
+			p.mu.Unlock()
+		}
+	}
+}
+
+// save — сохранить состояние (берёт снимок под p.mu и пишет на диск вне p.mu).
+func (p *Pool) save() {
+	p.mu.Lock()
+	snap := p.snapshotSaveLocked()
+	p.mu.Unlock()
+	p.writeSave(snap)
 }
 
 // addHistLocked — запись в историю тестов загрузки (последние histMax).
@@ -330,14 +373,16 @@ func (p *Pool) addHistLocked(e HistEntry) {
 		p.hist = append([]HistEntry{}, p.hist[len(p.hist)-histMax:]...)
 	}
 	p.histDirty = true
+	p.histGen++
 }
 
 // AddHistory — запись снаружи (проба своего сервера МАЯК).
 func (p *Pool) AddHistory(e HistEntry) {
 	p.mu.Lock()
 	p.addHistLocked(e)
-	p.saveLocked()
+	snap := p.snapshotSaveLocked()
 	p.mu.Unlock()
+	p.writeSave(snap)
 }
 
 // History — последние n записей, новые первыми.
@@ -449,35 +494,44 @@ func (p *Pool) download(ctx context.Context, u string) (string, time.Duration, e
 
 // rebuild — собрать узлы из подписок (дубликаты убираются).
 func (p *Pool) rebuild(ctx context.Context, force bool) {
+	p.rebuildMu.Lock()
+	defer p.rebuildMu.Unlock()
+
 	p.mu.Lock()
+	rev := p.reloadRev.Load()
 	srcs := append([]*sourceState{}, p.srcs...)
 	links := p.opt.Links
 	p.mu.Unlock()
+
+	var mergeMu sync.Mutex
 	nodes := map[string]*Node{}
+	prio := map[string]int{} // меньший индекс источника имеет приоритет при дедупликации
 	var order []string
-	add := func(list []Node, src string) {
+	merge := func(list []Node, src string, rank int) {
+		mergeMu.Lock()
 		for i := range list {
 			n := list[i]
-			if _, dup := nodes[n.ID]; dup {
+			if prevRank, dup := prio[n.ID]; dup {
+				if rank < prevRank {
+					n.Source = src
+					nodes[n.ID] = &n
+					prio[n.ID] = rank
+				}
 				continue
 			}
 			n.Source = src
 			nodes[n.ID] = &n
+			prio[n.ID] = rank
 			order = append(order, n.ID)
 		}
+		mergeMu.Unlock()
 	}
 	if strings.TrimSpace(links) != "" {
 		l, _ := ParseText(links)
-		add(l, "свои")
+		merge(l, "свои", -1)
 	}
-	// H-02: скачиваем не более 2 подписок одновременно и сразу разбираем,
-	// чтобы не держать в памяти все сырые тела (до 7×8 МБ) разом.
-	type parsedSrc struct {
-		nodes []Node
-		bad   int
-		mix   map[string]int
-	}
-	results := make([]parsedSrc, len(srcs))
+	// H-02 / MEDIUM-01: скачиваем не более 2 подписок одновременно, сразу парсим,
+	// сливаем в общую карту с дедупликацией и освобождаем временный срез.
 	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
 	for i, s := range srcs {
@@ -485,7 +539,7 @@ func (p *Pool) rebuild(ctx context.Context, force bool) {
 			continue
 		}
 		wg.Add(1)
-		go func(i int, s *sourceState) {
+		go func(rank int, s *sourceState) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -496,22 +550,21 @@ func (p *Pool) rebuild(ctx context.Context, force bool) {
 			for _, n := range l {
 				mix[n.Proto]++
 			}
-			results[i] = parsedSrc{nodes: l, bad: bad, mix: mix}
+			cnt := len(l)
+			merge(l, s.ID, rank)
+			l = nil
+			p.mu.Lock()
+			s.Count, s.Bad, s.Mix = cnt, bad, mix
+			p.mu.Unlock()
 		}(i, s)
 	}
 	wg.Wait()
-	for i, s := range srcs {
-		if !s.Enabled {
-			continue
-		}
-		r := results[i]
-		p.mu.Lock()
-		s.Count, s.Bad, s.Mix = len(r.nodes), r.bad, r.mix
-		p.mu.Unlock()
-		add(r.nodes, s.ID)
-		results[i].nodes = nil
-	}
 	p.mu.Lock()
+	if p.reloadRev.Load() != rev {
+		// Пока шла загрузка, пришёл более свежий Reload() — устаревший список не публикуем (MEDIUM-02).
+		p.mu.Unlock()
+		return
+	}
 	old := p.nodes
 	p.nodes, p.order = nodes, order
 	p.remapLocked(old)
@@ -807,8 +860,9 @@ func (p *Pool) check(ctx context.Context, refetch, skipRebuild bool) error {
 		}
 		cnt[p.res[id].Status]++
 	}
-	p.saveLocked()
+	snap := p.snapshotSaveLocked()
 	p.mu.Unlock()
+	p.writeSave(snap)
 	p.progress.Store("")
 	p.opt.Logf("подписки: проверено %d из %d, TCP отвечают %d, через ядро %d, живых %d (без ограничений %d) за %s",
 		len(cands), total, tcpN, len(ok), n, full, time.Since(t0).Round(time.Second))
@@ -870,8 +924,9 @@ func (p *Pool) Recheck(ctx context.Context) {
 	p.mu.Lock()
 	p.rankLocked()
 	p.lastRun = time.Now()
-	p.saveLocked()
+	snap := p.snapshotSaveLocked()
 	p.mu.Unlock()
+	p.writeSave(snap)
 	debug.FreeOSMemory()
 }
 
@@ -1019,6 +1074,12 @@ func writeFileAtomic(path string, b []byte) error {
 		}
 		return err
 	}
+	if runtime.GOOS != "windows" {
+		if df, err := os.Open(dir); err == nil {
+			_ = df.Sync()
+			_ = df.Close()
+		}
+	}
 	return nil
 }
 
@@ -1040,7 +1101,9 @@ func (p *Pool) cleanRemovedSourcesLocked() {
 	}
 }
 
-// cleanOrphanCacheFiles — удалить src-*.txt от удалённых источников (L-03).
+var srcCacheRe = regexp.MustCompile("^src-u[0-9a-f]{8}\\.txt$")
+
+// cleanOrphanCacheFiles — удалить осиротевшие src-uXXXXXXXX.txt от удалённых источников (L-03 / MEDIUM-03).
 func (p *Pool) cleanOrphanCacheFiles() {
 	if p.opt.StateDir == "" {
 		return
@@ -1057,7 +1120,7 @@ func (p *Pool) cleanOrphanCacheFiles() {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if !e.IsDir() && strings.HasPrefix(name, "src-") && strings.HasSuffix(name, ".txt") && !keep[name] {
+		if !e.IsDir() && srcCacheRe.MatchString(name) && !keep[name] {
 			_ = os.Remove(filepath.Join(p.opt.StateDir, name))
 		}
 	}

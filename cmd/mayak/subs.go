@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -57,10 +58,15 @@ func poolConfig(f subsFile, def sub.Config) sub.Config {
 	return c
 }
 
-func readSubsFile(path string, extra []string) (srcs []sub.Source, links string, f subsFile) {
+func readSubsFile(path string, extra []string) (srcs []sub.Source, links string, f subsFile, err error) {
 	if path != "" {
-		if b, err := os.ReadFile(path); err == nil {
-			_ = json.Unmarshal(b, &f)
+		b, rerr := os.ReadFile(path)
+		if rerr != nil {
+			if !errors.Is(rerr, os.ErrNotExist) {
+				err = rerr
+			}
+		} else if uerr := json.Unmarshal(b, &f); uerr != nil {
+			err = uerr
 		}
 	}
 	off := map[string]bool{}
@@ -84,7 +90,7 @@ func readSubsFile(path string, extra []string) (srcs []sub.Source, links string,
 		}
 		srcs = append(srcs, sub.Source{URL: u, Enabled: true})
 	}
-	return srcs, links + f.Links, f
+	return srcs, links + f.Links, f, err
 }
 
 // chain — куда отправлять «туннельный» трафик: свой сервер МАЯК, сервер из
@@ -389,7 +395,11 @@ func subsAPI(ch *chain, rt *route.Router, subsPath string, extra []string, speed
 
 // applySubsFile — перечитать subs.json: подписки, режим, периоды.
 func applySubsFile(ch *chain, subsPath string, extra []string, def sub.Config) {
-	srcs, links, f := readSubsFile(subsPath, extra)
+	srcs, links, f, err := readSubsFile(subsPath, extra)
+	if err != nil {
+		ch.logf("подписки: ошибка чтения %s (%v) — конфигурация и кэш не изменены", subsPath, err)
+		return
+	}
 	ch.pool.SetConfig(poolConfig(f, def))
 	ch.applyBudget(f)
 	ch.pool.Reload(srcs, links)

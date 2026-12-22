@@ -152,7 +152,10 @@ func runClient(args []string, auto bool) int {
 			raw = firstLink(string(b))
 		}
 	}
-	srcs, links, subsCfg := readSubsFile(*subFile, strings.Split(*subURLs, ","))
+	srcs, links, subsCfg, subsErr := readSubsFile(*subFile, strings.Split(*subURLs, ","))
+	if subsErr != nil {
+		logger.Printf("подписки: ошибка чтения %s (%v) — использую встроенные источники", *subFile, subsErr)
+	}
 	if subsCfg.Mode != "" && !flagSet(fs, "subs") {
 		*subsMode = subsCfg.Mode
 	}

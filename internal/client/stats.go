@@ -52,8 +52,9 @@ func (s *stats) noteConn(rd, wr int64, legs int) {
 		s.connMax = rd
 	}
 	s.recent = append(s.recent, rd)
-	if len(s.recent) > 96 {
-		s.recent = s.recent[len(s.recent)-96:]
+	if over := len(s.recent) - 96; over > 0 {
+		copy(s.recent, s.recent[over:])
+		s.recent = s.recent[:96]
 	}
 	s.mu.Unlock()
 }
@@ -90,8 +91,9 @@ func (c *Client) sampler(ctx context.Context) {
 			c.mu.Unlock()
 			c.st.mu.Lock()
 			c.st.samples = append(c.st.samples, sample{T: now.Unix(), Up: u - lu, Down: d - ld, Str: n})
-			if len(c.st.samples) > 180 {
-				c.st.samples = c.st.samples[len(c.st.samples)-180:]
+			if over := len(c.st.samples) - 180; over > 0 {
+				copy(c.st.samples, c.st.samples[over:])
+				c.st.samples = c.st.samples[:180]
 			}
 			c.st.mu.Unlock()
 			lu, ld = u, d
@@ -188,8 +190,10 @@ func newEventLog(max int) *eventLog { return &eventLog{max: max} }
 func (l *eventLog) add(kind, text string) {
 	l.mu.Lock()
 	l.ev = append(l.ev, Event{T: time.Now().Unix(), Kind: kind, Text: text})
-	if len(l.ev) > l.max {
-		l.ev = l.ev[len(l.ev)-l.max:]
+	if over := len(l.ev) - l.max; over > 0 {
+		copy(l.ev, l.ev[over:])
+		clear(l.ev[l.max:])
+		l.ev = l.ev[:l.max]
 	}
 	l.mu.Unlock()
 }

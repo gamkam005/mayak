@@ -24,6 +24,8 @@ type DoH struct {
 	cache   map[string]dnsEntry
 }
 
+const maxDNSCache = 2048
+
 type dnsEntry struct {
 	ips []net.IP
 	exp time.Time
@@ -63,7 +65,21 @@ func (d *DoH) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 				ttl = 60
 			}
 			d.mu.Lock()
-			d.cache[host] = dnsEntry{ips, time.Now().Add(time.Duration(ttl) * time.Second)}
+			now := time.Now()
+			if len(d.cache) >= maxDNSCache {
+				for k, v := range d.cache {
+					if now.After(v.exp) {
+						delete(d.cache, k)
+					}
+				}
+				for k := range d.cache {
+					if len(d.cache) < maxDNSCache {
+						break
+					}
+					delete(d.cache, k)
+				}
+			}
+			d.cache[host] = dnsEntry{ips, now.Add(time.Duration(ttl) * time.Second)}
 			d.mu.Unlock()
 			return ips, nil
 		}

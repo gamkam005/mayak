@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -25,6 +26,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -210,6 +212,75 @@ func isLoopbackBind(addr string) bool {
 // (на MikroTik это Files → mayak-data), на OpenWrt /etc, иначе рядом с программой.
 var generatedPassPath = defaultPassPath
 
+func uiPassDir(passFile string) string {
+	if passFile != "" {
+		return filepath.Dir(passFile)
+	}
+	return filepath.Dir(generatedPassPath())
+}
+
+// uiPassHashPath — файл с хэшем пароля, сменённого пользователем в веб-панели.
+// Имеет приоритет над MAYAK_UI_PASS / -ui-pass / ui.pass, чтобы пароль не
+// сбрасывался после перезагрузки контейнера или роутера.
+func uiPassHashPath(passFile string) string {
+	return filepath.Join(uiPassDir(passFile), "ui-password.hash")
+}
+
+const (
+	pwHashPrefix = "pbkdf2-sha256"
+	pwHashIter   = 100000
+	pwMinLen     = 6
+	pwMaxLen     = 128
+)
+
+type pwHash struct {
+	iter int
+	salt []byte
+	dk   []byte
+}
+
+func hashPasswordPBKDF2(pass string) (*pwHash, string, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, "", err
+	}
+	dk, err := pbkdf2.Key(sha256.New, pass, salt, pwHashIter, 32)
+	if err != nil {
+		return nil, "", err
+	}
+	enc := fmt.Sprintf("%s$%d$%s$%s", pwHashPrefix, pwHashIter, hex.EncodeToString(salt), hex.EncodeToString(dk))
+	return &pwHash{iter: pwHashIter, salt: salt, dk: dk}, enc, nil
+}
+
+func parsePasswordHash(s string) (*pwHash, error) {
+	s = strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
+	parts := strings.Split(s, "$")
+	if len(parts) != 4 || parts[0] != pwHashPrefix {
+		return nil, fmt.Errorf("неверный формат хэша пароля")
+	}
+	iter, err := strconv.Atoi(parts[1])
+	if err != nil || iter < 10000 || iter > 2000000 {
+		return nil, fmt.Errorf("неверное число итераций")
+	}
+	salt, err := hex.DecodeString(parts[2])
+	if err != nil || len(salt) < 8 {
+		return nil, fmt.Errorf("неверная соль")
+	}
+	dk, err := hex.DecodeString(parts[3])
+	if err != nil || len(dk) != 32 {
+		return nil, fmt.Errorf("неверная длина хэша")
+	}
+	return &pwHash{iter: iter, salt: salt, dk: dk}, nil
+}
+
+func (h *pwHash) match(pass string) bool {
+	dk, err := pbkdf2.Key(sha256.New, pass, h.salt, h.iter, len(h.dk))
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(dk, h.dk) == 1
+}
+
 func defaultPassPath() string {
 	if fi, err := os.Stat("/data"); err == nil && fi.IsDir() {
 		return "/data/ui.pass"
@@ -323,10 +394,13 @@ type failState struct {
 }
 
 type uiAuth struct {
-	hash   [32]byte
-	on     bool
-	secure bool
-	now    func() time.Time
+	hash     [32]byte
+	pbkdf    *pwHash
+	hashFile string
+	logf     func(string, ...any)
+	on       bool
+	secure   bool
+	now      func() time.Time
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -339,6 +413,48 @@ func newUIAuth(pass string, secure bool) *uiAuth {
 	a := &uiAuth{on: pass != "", secure: secure, now: time.Now, sessions: map[string]*session{}, fails: map[string]*failState{}}
 	a.hash = sha256.Sum256([]byte(pass))
 	return a
+}
+
+// loadUIAuth — приоритет: 1) пароль, сохранённый пользователем через веб в
+// ui-password.hash (не сбрасывается после перезагрузки, даже если задан MAYAK_UI_PASS),
+// 2) иначе обычный uiPassword (-ui-pass / -ui-pass-file / ui.pass).
+func loadUIAuth(flagPass, passFile, bind string, secure bool, logf func(string, ...any)) (*uiAuth, error) {
+	hashFile := uiPassHashPath(passFile)
+	if b, err := os.ReadFile(hashFile); err == nil {
+		if ph, perr := parsePasswordHash(string(b)); perr == nil {
+			if logf != nil {
+				logf("панель: вход по паролю, заданному в панели (%s)", hashFile)
+			}
+			a := newUIAuth("", secure)
+			a.on = true
+			a.pbkdf = ph
+			a.hashFile = hashFile
+			a.logf = logf
+			return a, nil
+		} else if logf != nil {
+			logf("панель: повреждён %s (%v) — использую пароль по умолчанию", hashFile, perr)
+		}
+	}
+	pass, err := uiPassword(flagPass, passFile, bind, logf)
+	if err != nil {
+		return nil, err
+	}
+	a := newUIAuth(pass, secure)
+	a.hashFile = hashFile
+	a.logf = logf
+	return a, nil
+}
+
+func (a *uiAuth) verifyPassword(pass string) bool {
+	a.mu.Lock()
+	ph := a.pbkdf
+	h := a.hash
+	a.mu.Unlock()
+	if ph != nil {
+		return ph.match(pass)
+	}
+	sum := sha256.Sum256([]byte(pass))
+	return subtle.ConstantTimeCompare(sum[:], h[:]) == 1
 }
 
 func randHex(n int) string {
@@ -489,8 +605,7 @@ func (a *uiAuth) login(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		body.Password = r.PostFormValue("password")
 	}
-	h := sha256.Sum256([]byte(body.Password))
-	if subtle.ConstantTimeCompare(h[:], a.hash[:]) != 1 {
+	if !a.verifyPassword(body.Password) {
 		a.noteFail(ip)
 		time.Sleep(300 * time.Millisecond)
 		writeJS(w, http.StatusUnauthorized, map[string]any{"ok": false, "err": "неверный пароль"})
@@ -503,6 +618,79 @@ func (a *uiAuth) login(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: id, Path: "/", HttpOnly: true, Secure: a.secure,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
 	writeJS(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *uiAuth) changePassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST", http.StatusMethodNotAllowed)
+		return
+	}
+	if !a.on {
+		writeJS(w, http.StatusBadRequest, map[string]any{"ok": false, "err": "панель работает без пароля"})
+		return
+	}
+	var body struct {
+		Current string `json:"current"`
+		New     string `json:"new"`
+		Confirm string `json:"confirm"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJS(w, http.StatusBadRequest, map[string]any{"ok": false, "err": "неверный JSON"})
+		return
+	}
+	if !a.verifyPassword(body.Current) {
+		time.Sleep(300 * time.Millisecond)
+		writeJS(w, http.StatusForbidden, map[string]any{"ok": false, "err": "неверный текущий пароль"})
+		return
+	}
+	if len(body.New) < pwMinLen {
+		writeJS(w, http.StatusBadRequest, map[string]any{"ok": false, "err": fmt.Sprintf("новый пароль должен быть не короче %d символов", pwMinLen)})
+		return
+	}
+	if len(body.New) > pwMaxLen {
+		writeJS(w, http.StatusBadRequest, map[string]any{"ok": false, "err": fmt.Sprintf("новый пароль слишком длинный (до %d символов)", pwMaxLen)})
+		return
+	}
+	if strings.ContainsAny(body.New, "\r\n") {
+		writeJS(w, http.StatusBadRequest, map[string]any{"ok": false, "err": "пароль не должен содержать перевод строки"})
+		return
+	}
+	if body.New != body.Confirm {
+		writeJS(w, http.StatusBadRequest, map[string]any{"ok": false, "err": "новый пароль и подтверждение не совпадают"})
+		return
+	}
+	if a.hashFile == "" {
+		writeJS(w, http.StatusInternalServerError, map[string]any{"ok": false, "err": "не задан путь сохранения пароля"})
+		return
+	}
+	ph, enc, err := hashPasswordPBKDF2(body.New)
+	if err != nil {
+		writeJS(w, http.StatusInternalServerError, map[string]any{"ok": false, "err": "не удалось зашифровать пароль"})
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(a.hashFile), 0o700); err != nil {
+		writeJS(w, http.StatusInternalServerError, map[string]any{"ok": false, "err": "не удалось создать папку: " + err.Error()})
+		return
+	}
+	if err := writeFileAtomic(a.hashFile, []byte(enc+"\n")); err != nil {
+		writeJS(w, http.StatusInternalServerError, map[string]any{"ok": false, "err": "не удалось сохранить пароль: " + err.Error()})
+		return
+	}
+	// применяем в памяти, сбрасываем все чужие сессии и обновляем текущую
+	a.mu.Lock()
+	a.pbkdf = ph
+	a.hash = [32]byte{}
+	newID := randHex(32)
+	newS := &session{csrf: randHex(24), exp: a.now().Add(sessionTTL)}
+	a.sessions = map[string]*session{newID: newS}
+	a.fails = map[string]*failState{}
+	a.mu.Unlock()
+	if a.logf != nil {
+		a.logf("панель: пароль изменён и сохранён в %s (для сброса удалите файл и перезапустите МАЯК)", a.hashFile)
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: newID, Path: "/", HttpOnly: true, Secure: a.secure,
+		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
+	writeJS(w, http.StatusOK, map[string]any{"ok": true, "csrf": newS.csrf})
 }
 
 func (a *uiAuth) logout(w http.ResponseWriter, r *http.Request) {
@@ -558,7 +746,7 @@ func (a *uiAuth) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		if r.URL.Path == "/api/session" {
-			writeJS(w, http.StatusOK, map[string]any{"auth": true, "csrf": s.csrf})
+			writeJS(w, http.StatusOK, map[string]any{"auth": true, "csrf": s.csrf, "hash_file": a.hashFile})
 			return
 		}
 		if unsafeMethod(r.Method) {
@@ -566,6 +754,10 @@ func (a *uiAuth) Wrap(next http.Handler) http.Handler {
 				writeJS(w, http.StatusForbidden, map[string]any{"ok": false, "err": "нет CSRF-токена или чужой источник"})
 				return
 			}
+		}
+		if r.URL.Path == "/api/password" {
+			a.changePassword(w, r)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

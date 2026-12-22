@@ -251,6 +251,17 @@ func (p *Pool) remapLocked(old map[string]*Node) {
 			p.opt.Logf("подписки: активный сервер пропал из подписки — переключаюсь на следующий живой")
 		}
 	}
+	// убрать результаты и отметки проверок по пропавшим серверам (иначе p.res и p.verified растут бесконечно)
+	for id := range p.res {
+		if p.nodes[id] == nil {
+			delete(p.res, id)
+		}
+	}
+	for id := range p.verified {
+		if p.nodes[id] == nil {
+			delete(p.verified, id)
+		}
+	}
 	// движки со старыми настройками закрыть
 	for id, e := range p.engines {
 		if p.nodes[id] == nil {

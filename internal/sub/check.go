@@ -35,7 +35,7 @@ func probe(ctx context.Context, e *Engine, testURL string, timeout time.Duration
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	tr := &http.Transport{
-		DialContext:       func(ctx context.Context, _, addr string) (net.Conn, error) { return e.Dial(ctx, addr) },
+		DialContext:       func(ctx context.Context, _, addr string) (net.Conn, error) { return e.DialProbe(ctx, addr) },
 		DisableKeepAlives: true, ResponseHeaderTimeout: timeout,
 	}
 	defer tr.CloseIdleConnections()
@@ -60,7 +60,10 @@ func probe(ctx context.Context, e *Engine, testURL string, timeout time.Duration
 func SpeedTest(ctx context.Context, e *Engine, url string, limit int64, timeout time.Duration) (float64, int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	tr := &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) { return e.Dial(ctx, addr) }}
+	tr := &http.Transport{
+		DialContext:       func(ctx context.Context, _, addr string) (net.Conn, error) { return e.DialProbe(ctx, addr) },
+		DisableKeepAlives: true, ForceAttemptHTTP2: false,
+	}
 	defer tr.CloseIdleConnections()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	t := time.Now()

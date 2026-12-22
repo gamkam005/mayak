@@ -4,19 +4,33 @@
 <style>
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1020;color:#e6ebf7;font:15px system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 form{background:#141d36;border:1px solid #24304f;border-radius:14px;padding:24px;width:min(340px,90vw)}
-h1{font-size:20px;margin:0 0 4px}p{color:#8a96b3;margin:0 0 16px;font-size:13px}
-input{width:100%;box-sizing:border-box;padding:11px 12px;border-radius:10px;border:1px solid #24304f;background:#0b1020;color:#e6ebf7;font:inherit}
-button{margin-top:12px;width:100%;padding:11px;border:0;border-radius:10px;background:#ffb83d;color:#1a1300;font:inherit;font-weight:700;cursor:pointer}
+h1{font-size:20px;margin:0 0 4px}p{color:#8a96b3;margin:0 0 16px;font-size:13px;line-height:1.4}
+.pw{position:relative;display:flex;align-items:center}
+.pw input{width:100%;box-sizing:border-box;padding:11px 42px 11px 12px;border-radius:10px;border:1px solid #24304f;background:#0b1020;color:#e6ebf7;font:inherit}
+.pw-eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:32px;height:32px;padding:0;margin:0;border:0;border-radius:8px;background:transparent;color:#8a96b3;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.pw-eye:hover,.pw-eye:focus-visible{color:#e6ebf7;background:#1c2848;outline:none}
+button[type=submit]{margin-top:12px;width:100%;padding:11px;border:0;border-radius:10px;background:#ffb83d;color:#1a1300;font:inherit;font-weight:700;cursor:pointer}
 #e{color:#ff5d73;font-size:13px;min-height:18px;margin-top:10px}
 </style></head><body>
 <form id="f" autocomplete="on">
- <h1>🗼 МАЯК</h1><p>Панель управления. Пароль — в файле <code>ui.pass</code> (на MikroTik: Files → mayak-data/ui.pass).</p>
- <input type="password" id="p" name="password" placeholder="Пароль" autocomplete="current-password" autofocus required>
+ <h1>🗼 МАЯК</h1><p>Панель управления. Пароль по умолчанию — в файле <code>ui.pass</code> (на MikroTik: Files → mayak-data/ui.pass). После смены в панели хранится в <code>ui-password.hash</code>.</p>
+ <div class="pw">
+  <input type="password" id="p" name="password" placeholder="Пароль" autocomplete="current-password" autofocus required>
+  <button type="button" class="pw-eye" id="eye" aria-label="Показать пароль" aria-pressed="false" title="Показать пароль">
+   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/>
+   </svg>
+  </button>
+ </div>
  <button type="submit">Войти</button>
  <div id="e"></div>
 </form>
 <script>
+const pEl=document.getElementById('p'),eye=document.getElementById('eye');
+const svgOpen='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>';
+const svgOff='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.8 21.8 0 0 1 5.06-5.94M9.9 4.24A10.94 10.94 0 0 1 12 4c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.35"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+eye.onclick=()=>{const show=pEl.type==='password';pEl.type=show?'text':'password';eye.setAttribute('aria-pressed',String(show));eye.setAttribute('aria-label',show?'Скрыть пароль':'Показать пароль');eye.title=show?'Скрыть пароль':'Показать пароль';eye.innerHTML=show?svgOff:svgOpen;pEl.focus();};
 document.getElementById('f').onsubmit=async ev=>{ev.preventDefault();const e=document.getElementById('e');e.textContent='';
- try{const r=await fetch('/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('p').value})});
+ try{const r=await fetch('/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pEl.value})});
  const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location='/panel';return}e.textContent=j.err||('ошибка '+r.status)}catch(x){e.textContent='нет связи с МАЯК'}};
 </script></body></html>

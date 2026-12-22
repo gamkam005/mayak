@@ -21,4 +21,6 @@ func NewEngine(map[string]any) (*Engine, error) { return nil, ErrNoEngine }
 
 func (e *Engine) Dial(context.Context, string) (net.Conn, error) { return nil, ErrNoEngine }
 
+func (e *Engine) DialProbe(context.Context, string) (net.Conn, error) { return nil, ErrNoEngine }
+
 func (e *Engine) Close() error { return nil }

@@ -342,7 +342,7 @@ func runClient(args []string, auto bool) int {
 		*uiTLS = true
 	}
 	if *ui != "" {
-		pass, perr := uiPassword(*uiPass, *uiPassFile, *ui, logger.Printf)
+		auth, perr := loadUIAuth(*uiPass, *uiPassFile, *ui, *uiTLS, logger.Printf)
 		ul, err := net.Listen("tcp", *ui)
 		if perr != nil {
 			logger.Printf("панель выключена: %v", perr)
@@ -354,21 +354,18 @@ func runClient(args []string, auto bool) int {
 		} else {
 			scheme := "http"
 			if *uiTLS {
-				dir := filepath.Dir(generatedPassPath())
-				if *uiPassFile != "" {
-					dir = filepath.Dir(*uiPassFile)
-				}
+				dir := uiPassDir(*uiPassFile)
 				if tc, err := uiTLSConfig(dir, logger.Printf); err != nil {
 					logger.Printf("панель: HTTPS не включился (%v) — работаю по HTTP", err)
 				} else {
 					ul, scheme = newHTTPSListener(ul, tc), "https"
 				}
 			}
+			auth.secure = scheme == "https"
 			client.Asset = func(n string) []byte { return webAsset(n, nil) }
 			if ov := webOverrides(); len(ov) > 0 {
 				logger.Printf("панель: свои страницы из файлов: %s", strings.Join(ov, ", "))
 			}
-			auth := newUIAuth(pass, scheme == "https")
 			wrap := func(h http.Handler) http.Handler { return auth.Wrap(redact.Middleware(h)) }
 			if !auth.on && !isLoopbackBind(*ui) {
 				logger.Printf("панель: ВНИМАНИЕ — без пароля на %s", *ui)

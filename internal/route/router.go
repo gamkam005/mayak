@@ -292,9 +292,25 @@ func isLocal(host string) bool {
 var _, cgnat, _ = net.ParseCIDR("100.64.0.0/10")
 var _, bench, _ = net.ParseCIDR("198.18.0.0/15")
 
+const maxRouterCache = 2048
+
 func (r *Router) entry(key string) *entry {
 	e := r.cache[key]
 	if e == nil {
+		if len(r.cache) >= maxRouterCache {
+			now := time.Now()
+			for k, v := range r.cache {
+				if now.After(v.okUntil) && now.After(v.tunnel) {
+					delete(r.cache, k)
+				}
+			}
+			for k := range r.cache {
+				if len(r.cache) < maxRouterCache {
+					break
+				}
+				delete(r.cache, k)
+			}
+		}
 		e = &entry{}
 		r.cache[key] = e
 	}

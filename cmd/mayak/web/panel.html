@@ -22,7 +22,11 @@ td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.mut{color:var(--mut)}
 tr.act td{background:#1b2a4a}.nm{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .err{max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bad)}
-textarea,input[type=text],select{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:13px ui-monospace,Consolas,monospace}
+textarea,input[type=text],input[type=password],select{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:13px ui-monospace,Consolas,monospace}
+.pw{position:relative;display:flex;align-items:center}
+.pw input{padding-right:38px}
+.pw-eye{position:absolute;right:5px;top:50%;transform:translateY(-50%);width:30px;height:30px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--mut);display:flex;align-items:center;justify-content:center;cursor:pointer}
+.pw-eye:hover,.pw-eye:focus-visible{color:var(--fg);background:#1c2848;outline:none}
 textarea{min-height:110px;resize:vertical}label.ch{display:flex;gap:8px;align-items:flex-start;padding:4px 0}
 .hint{color:var(--mut);font-size:12px;margin:4px 0 10px}h3{margin:4px 0 10px;font-size:15px}
 pre#log{white-space:pre-wrap;word-break:break-word;font:12px ui-monospace,Consolas,monospace;color:#c8d2ea;max-height:70vh;overflow:auto;margin:0}
@@ -122,6 +126,21 @@ pre#log{white-space:pre-wrap;word-break:break-word;font:12px ui-monospace,Consol
   <label class="ch" style="margin-top:10px"><input type="checkbox" id="honor"> <span>Слушать подписку: если она просит обновляться чаще (заголовок <code>profile-update-interval</code>), качать так, как она просит, но не чаще раза в 15 минут.</span></label>
   <div class="row" style="margin-top:8px"><button class="btn pri" onclick="save()">Сохранить и применить</button></div>
   <div class="hint" id="eff"></div></div>
+ <div class="card" id="pw-card" hidden><h3>Пароль панели</h3>
+  <div class="hint">Сменённый пароль сохраняется на диске и не сбрасывается при перезагрузке контейнера или роутера (имеет приоритет над <code>MAYAK_UI_PASS</code> и <code>ui.pass</code>).</div>
+  <form id="pw-form" onsubmit="changePassword(event)">
+   <div class="kv" style="align-items:center">
+    <div>Текущий пароль</div>
+    <div class="pw"><input type="password" id="pw-cur" autocomplete="current-password" required><button type="button" class="pw-eye" onclick="togglePw(this)" aria-label="Показать пароль" aria-pressed="false" title="Показать пароль"></button></div>
+    <div>Новый пароль</div>
+    <div class="pw"><input type="password" id="pw-new" autocomplete="new-password" placeholder="минимум 6 символов" required><button type="button" class="pw-eye" onclick="togglePw(this)" aria-label="Показать пароль" aria-pressed="false" title="Показать пароль"></button></div>
+    <div>Повторите новый</div>
+    <div class="pw"><input type="password" id="pw-cnf" autocomplete="new-password" required><button type="button" class="pw-eye" onclick="togglePw(this)" aria-label="Показать пароль" aria-pressed="false" title="Показать пароль"></button></div>
+   </div>
+   <div class="row" style="margin-top:10px"><button type="submit" class="btn pri" id="pw-btn">Сменить пароль</button><span class="mut" id="pw-msg"></span></div>
+   <div class="hint" id="pw-path"></div>
+  </form>
+ </div>
 </section>
 <section id="t-log">
  <div class="card"><div class="row" style="margin-bottom:8px"><label class="ch" style="padding:0"><input type="checkbox" id="follow" checked> обновлять</label><button class="btn sm" onclick="copyLog()">Скопировать</button><span class="mut">последние 500 строк, секреты скрыты</span></div>
@@ -244,8 +263,22 @@ async function save(){if(!cfg)return;const body={urls:$('urls').value.split('\n'
  refresh:$('refresh').value.trim(),recheck:$('recheck').value.trim(),test_url:$('testurl').value.trim(),honor_update_interval:$('honor').checked,budget:parseInt($('budget').value.trim()||'0',10)||0};
  try{const r=await api('/api/subs/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json().catch(()=>({}));
  if(r.ok&&j.ok){msg('сохранено, подписки перечитаны — идёт проверка',true);loadCfg();setTimeout(tick,500)}else msg(j.err||('ошибка '+r.status))}catch(e){msg(String(e.message||e))}}
+const eyeOpen='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>';
+const eyeOff='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.8 21.8 0 0 1 5.06-5.94M9.9 4.24A10.94 10.94 0 0 1 12 4c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.35"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+document.querySelectorAll('.pw-eye').forEach(b=>b.innerHTML=eyeOpen);
+function togglePw(b){const inp=b.previousElementSibling;const show=inp.type==='password';inp.type=show?'text':'password';b.setAttribute('aria-pressed',String(show));b.setAttribute('aria-label',show?'Скрыть пароль':'Показать пароль');b.title=show?'Скрыть пароль':'Показать пароль';b.innerHTML=show?eyeOff:eyeOpen;inp.focus()}
+async function changePassword(ev){ev.preventDefault();const cur=$('pw-cur').value,nw=$('pw-new').value,cnf=$('pw-cnf').value,st=$('pw-msg');st.textContent='';st.className='mut';
+ if(nw.length<6){st.className='bad';st.textContent='новый пароль должен быть не короче 6 символов';return}
+ if(nw!==cnf){st.className='bad';st.textContent='новый пароль и подтверждение не совпадают';return}
+ $('pw-btn').disabled=true;
+ try{const r=await api('/api/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({current:cur,new:nw,confirm:cnf})});
+  const j=await r.json().catch(()=>({}));
+  if(r.ok&&j.ok){if(j.csrf)CSRF=j.csrf;$('pw-cur').value='';$('pw-new').value='';$('pw-cnf').value='';st.className='ok';st.textContent='пароль изменён и сохранён';msg('пароль панели изменён',true)}
+  else{st.className='bad';st.textContent=j.err||('ошибка '+r.status);msg(st.textContent)}}
+ catch(e){st.className='bad';st.textContent='нет связи с МАЯК';msg(st.textContent)}
+ finally{$('pw-btn').disabled=false}}
 function copyLog(){navigator.clipboard?.writeText($('log').textContent).then(()=>msg('скопировано',true),()=>msg('не удалось скопировать'))}
-(async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin'});if(r.status===401){location='/login';return}const j=await r.json();CSRF=j.csrf||'';$('logout').hidden=!j.auth}catch(e){}
+(async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin'});if(r.status===401){location='/login';return}const j=await r.json();CSRF=j.csrf||'';$('logout').hidden=!j.auth;$('pw-card').hidden=!j.auth;if(j.hash_file)$('pw-path').textContent='Файл хэша: '+j.hash_file+' (для аварийного сброса удалите этот файл и перезапустите МАЯК).'}catch(e){}
  fetch('/api/stats',{credentials:'same-origin'}).then(r=>r.json()).then(j=>{if(j&&j.profile&&j.profile.name!=='direct')$('dash').hidden=false}).catch(()=>{});
  const h=location.hash.slice(1);const hb=document.querySelector(`nav button[data-t="${h}"]`);if(hb)hb.click();else tick();setInterval(tick,3000)})();
 </script></body></html>

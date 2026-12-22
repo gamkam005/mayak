@@ -342,7 +342,7 @@ func (p *Pool) SpeedTest(ctx context.Context, id, url string, target int64) (DL,
 		}
 		p.mu.Unlock()
 		fw := firstWait(delay)
-		d = dlTest(ctx, e.Dial, url, target, stallTimeout, fw, fw+15*time.Second)
+		d = dlTest(ctx, e.DialProbe, url, target, stallTimeout, fw, fw+15*time.Second)
 	}
 	in := asn.LookupString(ip)
 	p.mu.Lock()

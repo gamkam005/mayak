@@ -90,6 +90,17 @@ var newMu sync.Mutex
 
 // Dial открывает TCP до target (host:port) через сервер.
 func (e *Engine) Dial(ctx context.Context, target string) (net.Conn, error) {
+	return e.dial(ctx, target, false)
+}
+
+// DialProbe — как Dial, но привязывает поток Xray к ctx: для коротких проверок
+// и тестов загрузки, чтобы по таймауту ctx Xray сразу рвал зависший dial/поток,
+// не оставляя утечку горутин и сокетов.
+func (e *Engine) DialProbe(ctx context.Context, target string) (net.Conn, error) {
+	return e.dial(ctx, target, true)
+}
+
+func (e *Engine) dial(ctx context.Context, target string, bindCtx bool) (net.Conn, error) {
 	h, p, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, err
@@ -98,12 +109,16 @@ func (e *Engine) Dial(ctx context.Context, target string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Xray привязывает поток к ctx: отмена рвёт уже открытое соединение,
-	// поэтому живём до Close(), а ctx отменяет только ожидание.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return core.Dial(context.WithoutCancel(ctx), e.inst, xnet.TCPDestination(xnet.ParseAddress(h), xnet.Port(port)))
+	dctx := ctx
+	if !bindCtx {
+		// Xray привязывает поток к ctx: отмена рвёт уже открытое соединение,
+		// поэтому для рабочего трафика живём до Close().
+		dctx = context.WithoutCancel(ctx)
+	}
+	return core.Dial(dctx, e.inst, xnet.TCPDestination(xnet.ParseAddress(h), xnet.Port(port)))
 }
 
 func (e *Engine) Close() error { return e.inst.Close() }

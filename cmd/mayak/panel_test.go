@@ -369,3 +369,177 @@ func TestHTTPSListenerRedirectsPlainHTTP(t *testing.T) {
 		t.Fatalf("https: %q", b)
 	}
 }
+
+func TestPasswordChangeAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	gen := filepath.Join(dir, "ui.pass")
+	oldGen := generatedPassPath
+	generatedPassPath = func() string { return gen }
+	defer func() { generatedPassPath = oldGen }()
+	var logs []string
+	logf := func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+
+	start := func(flagPass, passFile string) (*httptest.Server, *uiAuth) {
+		a, err := loadUIAuth(flagPass, passFile, "0.0.0.0:9090", false, logf)
+		if err != nil {
+			t.Fatalf("loadUIAuth: %v", err)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/x", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
+		srv := httptest.NewServer(a.Wrap(mux))
+		t.Cleanup(srv.Close)
+		return srv, a
+	}
+
+	// 1. Первый запуск с env-паролем (как MAYAK_UI_PASS на MikroTik)
+	srv, _ := start("env-default-pass", "")
+	cl := noRedirect()
+
+	r := login(t, srv, "env-default-pass")
+	if r.StatusCode != 200 {
+		t.Fatalf("вход по env-паролю: %d", r.StatusCode)
+	}
+	var ck *http.Cookie
+	for _, c := range r.Cookies() {
+		if c.Name == sessionCookie {
+			ck = c
+		}
+	}
+	if ck == nil {
+		t.Fatal("нет cookie сессии")
+	}
+
+	// Получить CSRF
+	req, _ := http.NewRequest("GET", srv.URL+"/api/session", nil)
+	req.AddCookie(ck)
+	sr, err := cl.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess struct {
+		Auth     bool   `json:"auth"`
+		CSRF     string `json:"csrf"`
+		HashFile string `json:"hash_file"`
+	}
+	_ = json.NewDecoder(sr.Body).Decode(&sess)
+	sr.Body.Close()
+	if !sess.Auth || sess.CSRF == "" || sess.HashFile != filepath.Join(dir, "ui-password.hash") {
+		t.Fatalf("session: %+v", sess)
+	}
+
+	postPW := func(cookie *http.Cookie, csrf, cur, nw, cnf string) (*http.Response, map[string]any) {
+		b, _ := json.Marshal(map[string]string{"current": cur, "new": nw, "confirm": cnf})
+		req, _ := http.NewRequest("POST", srv.URL+"/api/password", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		resp, err := cl.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&m)
+		resp.Body.Close()
+		return resp, m
+	}
+
+	// Без CSRF → 403
+	if resp, _ := postPW(ck, "", "env-default-pass", "NewStrong123", "NewStrong123"); resp.StatusCode != 403 {
+		t.Errorf("без CSRF: %d", resp.StatusCode)
+	}
+	// Неверный текущий → 403
+	if resp, _ := postPW(ck, sess.CSRF, "wrong-cur", "NewStrong123", "NewStrong123"); resp.StatusCode != 403 {
+		t.Errorf("неверный текущий: %d", resp.StatusCode)
+	}
+	// Несовпадение подтверждения → 400
+	if resp, _ := postPW(ck, sess.CSRF, "env-default-pass", "NewStrong123", "OtherStrong123"); resp.StatusCode != 400 {
+		t.Errorf("несовпадение: %d", resp.StatusCode)
+	}
+	// Слишком короткий → 400
+	if resp, _ := postPW(ck, sess.CSRF, "env-default-pass", "123", "123"); resp.StatusCode != 400 {
+		t.Errorf("короткий пароль: %d", resp.StatusCode)
+	}
+
+	// Валидная смена пароля
+	resp, m := postPW(ck, sess.CSRF, "env-default-pass", "MyNewStrongPass!42", "MyNewStrongPass!42")
+	if resp.StatusCode != 200 || m["ok"] != true || m["csrf"] == "" {
+		t.Fatalf("смена пароля: %d %+v", resp.StatusCode, m)
+	}
+	var newCK *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookie {
+			newCK = c
+		}
+	}
+	if newCK == nil || newCK.Value == ck.Value {
+		t.Fatal("сессия должна была обновиться")
+	}
+
+	// Старая сессия больше не работает, новая работает
+	reqOld, _ := http.NewRequest("GET", srv.URL+"/api/x", nil)
+	reqOld.AddCookie(ck)
+	if ro, _ := cl.Do(reqOld); ro.StatusCode != 401 {
+		t.Errorf("старая сессия должна быть сброшена: %d", ro.StatusCode)
+	}
+	reqNew, _ := http.NewRequest("GET", srv.URL+"/api/x", nil)
+	reqNew.AddCookie(newCK)
+	if rn, _ := cl.Do(reqNew); rn.StatusCode != 200 {
+		t.Errorf("новая сессия должна работать: %d", rn.StatusCode)
+	}
+
+	// Проверить файл хэша на диске (0600, не plaintext)
+	hf := filepath.Join(dir, "ui-password.hash")
+	fi, err := os.Stat(hf)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("ui-password.hash: %v %v", fi, err)
+	}
+	raw, _ := os.ReadFile(hf)
+	if !strings.HasPrefix(string(raw), "pbkdf2-sha256$") || strings.Contains(string(raw), "MyNewStrongPass!42") {
+		t.Fatalf("неверный формат хэша: %q", string(raw))
+	}
+	for _, l := range logs {
+		if strings.Contains(l, "MyNewStrongPass!42") || strings.Contains(l, "env-default-pass") {
+			t.Fatalf("пароль попал в журнал: %s", l)
+		}
+	}
+
+	// Вход в том же процессе: старый отклонён, новый принят
+	if r := login(t, srv, "env-default-pass"); r.StatusCode != 401 {
+		t.Errorf("старый пароль не должен подходить: %d", r.StatusCode)
+	}
+	if r := login(t, srv, "MyNewStrongPass!42"); r.StatusCode != 200 {
+		t.Errorf("новый пароль должен подходить: %d", r.StatusCode)
+	}
+
+	// 2. Имитация перезапуска с тем же dataDir и СТАРЫМ env-паролем
+	srv2, _ := start("env-default-pass", "")
+	if r := login(t, srv2, "env-default-pass"); r.StatusCode != 401 {
+		t.Errorf("после перезапуска старый env-пароль не должен подходить: %d", r.StatusCode)
+	}
+	if r := login(t, srv2, "MyNewStrongPass!42"); r.StatusCode != 200 {
+		t.Errorf("после перезапуска новый пароль должен сохраниться: %d", r.StatusCode)
+	}
+
+	// 3. Аварийный сброс: удалить ui-password.hash → снова работает env-пароль
+	_ = os.Remove(hf)
+	srv3, _ := start("env-default-pass", "")
+	if r := login(t, srv3, "env-default-pass"); r.StatusCode != 200 {
+		t.Errorf("после удаления ui-password.hash должен вернуться env-пароль: %d", r.StatusCode)
+	}
+
+	// 4. Режим Asuswrt-Merlin (-ui-pass-file /jffs/addons/mayak/ui.pass)
+	merlinDir := t.TempDir()
+	merlinPass := filepath.Join(merlinDir, "ui.pass")
+	_ = os.WriteFile(merlinPass, []byte("merlin-init-pass\n"), 0o600)
+	srvM, aM := start("", merlinPass)
+	if aM.hashFile != filepath.Join(merlinDir, "ui-password.hash") {
+		t.Fatalf("merlin hashFile: %s", aM.hashFile)
+	}
+	if r := login(t, srvM, "merlin-init-pass"); r.StatusCode != 200 {
+		t.Fatalf("merlin init login: %d", r.StatusCode)
+	}
+}

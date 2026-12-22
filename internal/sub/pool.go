@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -132,7 +134,7 @@ func New(opt Options) *Pool {
 		opt.Concurrency = 32
 	}
 	if opt.ProbeWorkers <= 0 {
-		opt.ProbeWorkers = 8
+		opt.ProbeWorkers = 4
 	}
 	if opt.ProbeMax <= 0 {
 		opt.ProbeMax = 48
@@ -471,6 +473,7 @@ func (p *Pool) rebuild(ctx context.Context, force bool) {
 			continue
 		}
 		l, bad := ParseText(bodies[i])
+		bodies[i] = "" // сразу освободить тело подписки (до 8 МБ на источник)
 		mix := map[string]int{}
 		for _, n := range l {
 			mix[n.Proto]++
@@ -653,7 +656,7 @@ func (p *Pool) probeNode(ctx context.Context, n *Node, r *Result, extra int, fre
 			if freeze && p.opt.FreezeURL != "-" {
 				p.freezeTest(ctx, n, r, extra, func(ctx context.Context, target int64) DL {
 					fw := firstWait(time.Duration(r.Delay) * time.Millisecond)
-					return dlTest(ctx, e.Dial, freezeURL(p.opt.FreezeURL, target), target, stallTimeout, fw, fw+15*time.Second)
+					return dlTest(ctx, e.DialProbe, freezeURL(p.opt.FreezeURL, target), target, stallTimeout, fw, fw+15*time.Second)
 				})
 			}
 		}
@@ -777,6 +780,9 @@ func (p *Pool) Check(ctx context.Context, refetch bool) error {
 		p.opt.Logf("подписки: тест загрузки 256 КБ — качают %d, медленные %d, заморожены %d, не проверено %d",
 			cnt[StatusWorking], cnt[StatusSlow], cnt[StatusFrozen], cnt[StatusReachable])
 	}
+	// вернуть ОС временную память от экземпляров Xray (особенно важно в контейнере с memory.high)
+	runtime.GC()
+	debug.FreeOSMemory()
 	return nil
 }
 
@@ -824,6 +830,7 @@ func (p *Pool) Recheck(ctx context.Context) {
 	p.lastRun = time.Now()
 	p.saveLocked()
 	p.mu.Unlock()
+	debug.FreeOSMemory()
 }
 
 func keys(m map[string]bool) (o []string) {

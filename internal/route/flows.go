@@ -86,6 +86,7 @@ func (l *flowLog) start(conn net.Conn, host, port string) *flowRec {
 			}
 			keep = append(keep, r)
 		}
+		clear(l.recs[len(keep):])
 		l.recs = keep
 	}
 	return f

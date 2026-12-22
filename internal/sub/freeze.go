@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -117,7 +118,9 @@ func dlTest(ctx context.Context, dial func(ctx context.Context, addr string) (ne
 		if resp.StatusCode >= 400 {
 			err = fmt.Errorf("HTTP %d", resp.StatusCode)
 		} else {
-			buf := make([]byte, 32<<10)
+			bp := dlBufPool.Get().(*[]byte)
+			defer dlBufPool.Put(bp)
+			buf := *bp
 			for res.Bytes < target {
 				n, e := resp.Body.Read(buf)
 				if n > 0 {
@@ -212,3 +215,5 @@ type HistEntry struct {
 }
 
 const histMax = 1000
+
+var dlBufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}

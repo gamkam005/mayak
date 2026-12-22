@@ -64,23 +64,7 @@ func (d *DoH) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 			if ttl < 60 {
 				ttl = 60
 			}
-			d.mu.Lock()
-			now := time.Now()
-			if len(d.cache) >= maxDNSCache {
-				for k, v := range d.cache {
-					if now.After(v.exp) {
-						delete(d.cache, k)
-					}
-				}
-				for k := range d.cache {
-					if len(d.cache) < maxDNSCache {
-						break
-					}
-					delete(d.cache, k)
-				}
-			}
-			d.cache[host] = dnsEntry{ips, now.Add(time.Duration(ttl) * time.Second)}
-			d.mu.Unlock()
+			d.putCache(host, ips, time.Now().Add(time.Duration(ttl)*time.Second))
 			return ips, nil
 		}
 		if err == nil {
@@ -200,4 +184,24 @@ func parseAnswer(b []byte, qtype uint16) ([]net.IP, uint32, error) {
 		p += rl
 	}
 	return ips, ttl, nil
+}
+
+func (d *DoH) putCache(host string, ips []net.IP, exp time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := time.Now()
+	if len(d.cache) >= maxDNSCache {
+		for k, v := range d.cache {
+			if now.After(v.exp) {
+				delete(d.cache, k)
+			}
+		}
+		for k := range d.cache {
+			if len(d.cache) < maxDNSCache {
+				break
+			}
+			delete(d.cache, k)
+		}
+	}
+	d.cache[host] = dnsEntry{ips, exp}
 }

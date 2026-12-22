@@ -638,7 +638,14 @@ func (a *uiAuth) changePassword(w http.ResponseWriter, r *http.Request) {
 		writeJS(w, http.StatusBadRequest, map[string]any{"ok": false, "err": "неверный JSON"})
 		return
 	}
+	ip := clientIP(r)
+	if d := a.retryAfter(ip); d > 0 {
+		w.Header().Set("Retry-After", fmt.Sprint(int(d.Seconds())+1))
+		writeJS(w, http.StatusTooManyRequests, map[string]any{"ok": false, "err": fmt.Sprintf("слишком много попыток, подождите %d с", int(d.Seconds())+1)})
+		return
+	}
 	if !a.verifyPassword(body.Current) {
+		a.noteFail(ip)
 		time.Sleep(300 * time.Millisecond)
 		writeJS(w, http.StatusForbidden, map[string]any{"ok": false, "err": "неверный текущий пароль"})
 		return
@@ -911,6 +918,12 @@ func writeFileAtomic(path string, b []byte) error {
 			return os.Rename(tmp, path)
 		}
 		return err
+	}
+	if runtime.GOOS != "windows" {
+		if df, err := os.Open(dir); err == nil {
+			_ = df.Sync()
+			_ = df.Close()
+		}
 	}
 	return nil
 }

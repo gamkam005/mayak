@@ -61,7 +61,8 @@ type cstream struct {
 	id       uint32
 	conn     net.Conn
 	target   string
-	wq       chan []byte // данные к пользователю
+	wq       chan []byte   // данные к пользователю
+	done     chan struct{} // закрывается при завершении потока (вместо close(wq))
 	finOnce  sync.Once
 	closed   atomic.Bool
 	upDone   atomic.Bool
@@ -228,7 +229,7 @@ func (c *Client) Open(conn net.Conn, target string) {
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
-	st := &cstream{id: id, conn: conn, target: target, wq: make(chan []byte, 256), opened: time.Now()}
+	st := &cstream{id: id, conn: conn, target: target, wq: make(chan []byte, 256), done: make(chan struct{}), opened: time.Now()}
 	c.streams[id] = st
 	c.lastUse = time.Now()
 	c.pushLocked(protocol.Frame{Stream: id, Type: protocol.TypeSYN, Payload: []byte(target)})
@@ -306,21 +307,26 @@ func (c *Client) reader(st *cstream, gen uint64) {
 
 // writer: туннель → пользователь.
 func (c *Client) writer(st *cstream) {
-	for p := range st.wq {
-		if p == nil { // FIN от сервера
-			if tc, ok := st.conn.(interface{ CloseWrite() error }); ok {
-				_ = tc.CloseWrite()
-			} else {
-				_ = st.conn.Close()
-			}
-			st.downDone.Store(true)
-			c.maybeFinish(st)
-			continue
-		}
-		_ = st.conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
-		if _, err := st.conn.Write(p); err != nil {
-			c.reset(st, true)
+	for {
+		select {
+		case <-st.done:
 			return
+		case p := <-st.wq:
+			if p == nil { // FIN от сервера
+				if tc, ok := st.conn.(interface{ CloseWrite() error }); ok {
+					_ = tc.CloseWrite()
+				} else {
+					_ = st.conn.Close()
+				}
+				st.downDone.Store(true)
+				c.maybeFinish(st)
+				continue
+			}
+			_ = st.conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
+			if _, err := st.conn.Write(p); err != nil {
+				c.reset(st, true)
+				return
+			}
 		}
 	}
 }
@@ -346,7 +352,7 @@ func (c *Client) reset(st *cstream, notify bool) {
 	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
-	st.finOnce.Do(func() { close(st.wq) })
+	st.finOnce.Do(func() { close(st.done) })
 }
 
 // ---------- вверх ----------
@@ -505,7 +511,7 @@ func (c *Client) sendUp(ctx context.Context, w *worker, body []byte, off, gen ui
 				c.st.legs.Add(1)
 				c.st.legRTT(time.Since(t0))
 				if resp.StatusCode == http.StatusConflict {
-					c.resetSession("сервер не знает сессию (перезапуск?)")
+					c.resetSession(gen, "сервер не знает сессию (перезапуск?)")
 					return
 				}
 				if !keep || resp.Close {
@@ -523,7 +529,7 @@ func (c *Client) sendUp(ctx context.Context, w *worker, body []byte, off, gen ui
 			c.st.retries.Add(1)
 		}
 		if attempt >= 30 {
-			c.resetSession("не удаётся отправить данные: " + err.Error())
+			c.resetSession(gen, "не удаётся отправить данные: " + err.Error())
 			return
 		}
 		sleepCtx(ctx, backoff(attempt))
@@ -593,7 +599,7 @@ func (c *Client) downWorker(ctx context.Context, idx int) {
 			w.retire()
 		}
 		if resp.StatusCode == http.StatusConflict {
-			c.resetSession("сервер не знает сессию")
+			c.resetSession(gen, "сервер не знает сессию")
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -637,23 +643,29 @@ func (c *Client) dispatch(f protocol.Frame) {
 	switch f.Type {
 	case protocol.TypeData:
 		c.st.downBytes.Add(int64(len(f.Payload)))
-		func() {
-			defer func() { _ = recover() }() // канал мог закрыться
-			st.wq <- f.Payload
-		}()
+		select {
+		case st.wq <- f.Payload:
+		case <-st.done:
+		}
 	case protocol.TypeFIN:
-		func() {
-			defer func() { _ = recover() }()
-			st.wq <- nil
-		}()
+		select {
+		case st.wq <- nil:
+		case <-st.done:
+		}
 	case protocol.TypeRST:
 		c.reset(st, false)
 	}
 }
 
 // resetSession — начать новую сессию (все текущие потоки рвутся).
-func (c *Client) resetSession(why string) {
+// Если expectedGen != 0 и сессия уже сменилась (например, запоздал HTTP 409 от старого поколения),
+// сброс игнорируется (H-07).
+func (c *Client) resetSession(expectedGen uint64, why string) {
 	c.mu.Lock()
+	if expectedGen != 0 && c.gen != expectedGen {
+		c.mu.Unlock()
+		return
+	}
 	old := c.streams
 	c.streams = map[uint32]*cstream{}
 	c.gen++
@@ -690,17 +702,19 @@ func (c *Client) idleReset(ctx context.Context) {
 		c.mu.Lock()
 		idle := len(c.streams) == 0 && len(c.upQ) == 0 && c.upOff > 0 && time.Since(c.lastUse) > 60*time.Second
 		busy := len(c.streams) > 0
+		curGen := c.gen
 		c.mu.Unlock()
 		if idle {
-			c.resetSession("простой больше минуты")
+			c.resetSession(curGen, "простой больше минуты")
 			continue
 		}
 		// сторож: потоки открыты, а вниз ничего не приходит 30 с — сессия сломалась
 		c.dmu.Lock()
 		got := c.downR.Next
+		buffered := c.downR.Buffered()
 		c.dmu.Unlock()
-		if busy && got == lastGot && c.downR.Buffered() > 0 && time.Since(lastMove) > 30*time.Second {
-			c.resetSession("30 с без продвижения потока вниз")
+		if busy && got == lastGot && buffered > 0 && time.Since(lastMove) > 30*time.Second {
+			c.resetSession(curGen, "30 с без продвижения потока вниз")
 		}
 		if got != lastGot || !busy {
 			lastGot, lastMove = got, time.Now()

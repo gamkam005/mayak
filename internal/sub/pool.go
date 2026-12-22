@@ -239,7 +239,9 @@ func (p *Pool) Reload(list []Source, links string) {
 		}
 	}
 	p.opt.Links = links
+	p.cleanRemovedSourcesLocked()
 	p.mu.Unlock()
+	p.cleanOrphanCacheFiles()
 	p.rebuild(context.Background(), false)
 	p.Kick()
 }
@@ -299,21 +301,30 @@ func (p *Pool) saveLocked() {
 			st.Results[id] = r
 		}
 	}
-	b, _ := json.Marshal(st)
-	_ = os.MkdirAll(p.opt.StateDir, 0o700)
-	_ = os.WriteFile(f+".tmp", b, 0o600)
-	_ = os.Rename(f+".tmp", f)
+	if b, err := json.Marshal(st); err == nil {
+		if err := writeFileAtomic(f, b); err != nil && p.opt.Logf != nil {
+			p.opt.Logf("подписки: не удалось сохранить state.json: %v", err)
+		}
+	}
 	if p.histDirty {
 		h := p.path("freeze-history.json")
-		b, _ := json.Marshal(p.hist)
-		_ = os.WriteFile(h+".tmp", b, 0o600)
-		_ = os.Rename(h+".tmp", h)
-		p.histDirty = false
+		if b, err := json.Marshal(p.hist); err == nil {
+			if err := writeFileAtomic(h, b); err != nil {
+				if p.opt.Logf != nil {
+					p.opt.Logf("подписки: не удалось сохранить freeze-history.json: %v", err)
+				}
+			} else {
+				p.histDirty = false
+			}
+		}
 	}
 }
 
 // addHistLocked — запись в историю тестов загрузки (последние histMax).
 func (p *Pool) addHistLocked(e HistEntry) {
+	e.Node = strings.Clone(e.Node)
+	e.Name = strings.Clone(e.Name)
+	e.IP = strings.Clone(e.IP)
 	p.hist = append(p.hist, e)
 	if len(p.hist) > histMax {
 		p.hist = append([]HistEntry{}, p.hist[len(p.hist)-histMax:]...)
@@ -381,8 +392,9 @@ func (p *Pool) fetchOne(ctx context.Context, s *sourceState, force bool) string 
 	s.Err, s.Fetched = "", time.Now()
 	p.mu.Unlock()
 	if cache != "" {
-		_ = os.MkdirAll(p.opt.StateDir, 0o700)
-		_ = os.WriteFile(cache, []byte(body), 0o600)
+		if err := writeFileAtomic(cache, []byte(body)); err != nil && p.opt.Logf != nil {
+			p.opt.Logf("подписки: не удалось сохранить кэш %s: %v", filepath.Base(cache), err)
+		}
 	}
 	return body
 }
@@ -458,30 +470,46 @@ func (p *Pool) rebuild(ctx context.Context, force bool) {
 		l, _ := ParseText(links)
 		add(l, "свои")
 	}
+	// H-02: скачиваем не более 2 подписок одновременно и сразу разбираем,
+	// чтобы не держать в памяти все сырые тела (до 7×8 МБ) разом.
+	type parsedSrc struct {
+		nodes []Node
+		bad   int
+		mix   map[string]int
+	}
+	results := make([]parsedSrc, len(srcs))
+	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
-	bodies := make([]string, len(srcs))
 	for i, s := range srcs {
 		if !s.Enabled {
 			continue
 		}
 		wg.Add(1)
-		go func(i int, s *sourceState) { defer wg.Done(); bodies[i] = p.fetchOne(ctx, s, force) }(i, s)
+		go func(i int, s *sourceState) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			body := p.fetchOne(ctx, s, force)
+			l, bad := ParseText(body)
+			body = "" // сразу освободить сырое тело подписки
+			mix := map[string]int{}
+			for _, n := range l {
+				mix[n.Proto]++
+			}
+			results[i] = parsedSrc{nodes: l, bad: bad, mix: mix}
+		}(i, s)
 	}
 	wg.Wait()
 	for i, s := range srcs {
 		if !s.Enabled {
 			continue
 		}
-		l, bad := ParseText(bodies[i])
-		bodies[i] = "" // сразу освободить тело подписки (до 8 МБ на источник)
-		mix := map[string]int{}
-		for _, n := range l {
-			mix[n.Proto]++
-		}
+		r := results[i]
 		p.mu.Lock()
-		s.Count, s.Bad, s.Mix = len(l), bad, mix
+		s.Count, s.Bad, s.Mix = len(r.nodes), r.bad, r.mix
 		p.mu.Unlock()
-		add(l, s.ID)
+		add(r.nodes, s.ID)
+		results[i].nodes = nil
 	}
 	p.mu.Lock()
 	old := p.nodes
@@ -682,13 +710,19 @@ func (p *Pool) freezeTest(ctx context.Context, n *Node, r *Result, extra int, ru
 
 // Check — полный прогон: TCP-пинг выборки, затем реальная задержка через ядро.
 func (p *Pool) Check(ctx context.Context, refetch bool) error {
+	return p.check(ctx, refetch, false)
+}
+
+func (p *Pool) check(ctx context.Context, refetch, skipRebuild bool) error {
 	if !p.checking.CompareAndSwap(false, true) {
 		return errors.New("проверка уже идёт")
 	}
 	defer p.checking.Store(false)
 	t0 := time.Now()
-	p.progress.Store("скачиваю подписки")
-	p.rebuild(ctx, refetch)
+	if !skipRebuild {
+		p.progress.Store("скачиваю подписки")
+		p.rebuild(ctx, refetch)
+	}
 	cands := p.candidates(p.opt.MaxCandidates)
 	p.progress.Store(fmt.Sprintf("TCP-проба %d серверов", len(cands)))
 	type tr struct {
@@ -754,10 +788,12 @@ func (p *Pool) Check(ctx context.Context, refetch bool) error {
 		}
 		p.probeNode(ctx, n, r, p.retries(n.ID), true)
 		p.mu.Lock()
-		if old := p.res[n.ID]; old != nil {
-			r.Speed = old.Speed
+		if p.nodes[n.ID] != nil {
+			if old := p.res[n.ID]; old != nil {
+				r.Speed = old.Speed
+			}
+			p.res[n.ID] = r
 		}
-		p.res[n.ID] = r
 		p.mu.Unlock()
 	})
 	p.mu.Lock()
@@ -780,8 +816,7 @@ func (p *Pool) Check(ctx context.Context, refetch bool) error {
 		p.opt.Logf("подписки: тест загрузки 256 КБ — качают %d, медленные %d, заморожены %d, не проверено %d",
 			cnt[StatusWorking], cnt[StatusSlow], cnt[StatusFrozen], cnt[StatusReachable])
 	}
-	// вернуть ОС временную память от экземпляров Xray (особенно важно в контейнере с memory.high)
-	runtime.GC()
+	// вернуть ОС временную память от экземпляров Xray (FreeOSMemory сам запускает GC)
 	debug.FreeOSMemory()
 	return nil
 }
@@ -793,22 +828,29 @@ func (p *Pool) Recheck(ctx context.Context) {
 	}
 	defer p.checking.Store(false)
 	p.mu.Lock()
-	var ids []string
+	var list []*Node
 	seen := map[string]bool{}
 	for _, id := range append(append([]string{}, p.alive...), keys(p.pinned)...) {
-		if !seen[id] && p.nodes[id] != nil {
-			seen[id] = true
-			ids = append(ids, id)
+		if !seen[id] {
+			if n := p.nodes[id]; n != nil {
+				seen[id] = true
+				list = append(list, n)
+			}
 		}
 	}
 	p.mu.Unlock()
-	parallel(ctx, len(ids), p.opt.ProbeWorkers, func(i int) {
-		p.mu.Lock()
-		n := p.nodes[ids[i]]
-		p.mu.Unlock()
+	parallel(ctx, len(list), p.opt.ProbeWorkers, func(i int) {
+		n := list[i]
+		if n == nil {
+			return
+		}
 		r := &Result{ID: n.ID, Checked: time.Now()}
 		p.probeNode(ctx, n, r, p.retries(n.ID), p.freezeDue(n.ID))
 		p.mu.Lock()
+		if p.nodes[n.ID] == nil {
+			p.mu.Unlock()
+			return
+		}
 		if old := p.res[n.ID]; old != nil {
 			r.TCP, r.Speed = old.TCP, old.Speed
 			if r.DL == nil && r.OK {
@@ -945,3 +987,78 @@ func (p *Pool) freezeDue(id string) bool {
 
 // errQueue — сервер ответил на TCP, но до проверки через ядро очередь не дошла.
 const errQueue = "не дошла очередь"
+
+// writeFileAtomic — безопасная запись через временный файл в том же каталоге + Sync + Rename.
+func writeFileAtomic(path string, b []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".sub-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, 0o600)
+	if err := os.Rename(tmp, path); err != nil {
+		if runtime.GOOS == "windows" {
+			_ = os.Remove(path)
+			return os.Rename(tmp, path)
+		}
+		return err
+	}
+	return nil
+}
+
+// cleanRemovedSourcesLocked — убрать p.ivl и p.tried для удалённых источников (L-03).
+func (p *Pool) cleanRemovedSourcesLocked() {
+	active := make(map[string]bool, len(p.srcs))
+	for _, s := range p.srcs {
+		active[s.ID] = true
+	}
+	for id := range p.ivl {
+		if !active[id] {
+			delete(p.ivl, id)
+		}
+	}
+	for id := range p.tried {
+		if !active[id] {
+			delete(p.tried, id)
+		}
+	}
+}
+
+// cleanOrphanCacheFiles — удалить src-*.txt от удалённых источников (L-03).
+func (p *Pool) cleanOrphanCacheFiles() {
+	if p.opt.StateDir == "" {
+		return
+	}
+	p.mu.Lock()
+	keep := make(map[string]bool, len(p.srcs))
+	for _, s := range p.srcs {
+		keep["src-"+srcID(s.URL)+".txt"] = true
+	}
+	p.mu.Unlock()
+	entries, err := os.ReadDir(p.opt.StateDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() && strings.HasPrefix(name, "src-") && strings.HasSuffix(name, ".txt") && !keep[name] {
+			_ = os.Remove(filepath.Join(p.opt.StateDir, name))
+		}
+	}
+}

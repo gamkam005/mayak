@@ -68,7 +68,7 @@ func ParseText(body string) (nodes []Node, bad int) {
 		if !strings.Contains(line, "://") {
 			continue
 		}
-		n, err := ParseLink(line)
+		n, err := ParseLink(strings.Clone(line))
 		if err != nil {
 			bad++
 			continue
@@ -107,7 +107,9 @@ func ParseLink(s string) (Node, error) {
 	if n.Host == "" || n.Port <= 0 || n.Port > 65535 {
 		return Node{}, errors.New("нет адреса")
 	}
-	n.Link = s
+	n.Host = strings.Clone(n.Host)
+	n.Name = strings.Clone(n.Name)
+	n.Link = strings.Clone(s)
 	n.ID = nodeID(n)
 	return n, nil
 }

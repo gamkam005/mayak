@@ -8,12 +8,12 @@ import (
 )
 
 func TestRouterCacheBounded(t *testing.T) {
-	r := New(Config{Mode: ModeDirect})
+	r := &Router{cache: map[string]*entry{}}
 	r.mu.Lock()
 	for i := 0; i < maxRouterCache+500; i++ {
 		e := r.entry(fmt.Sprintf("host-%d.example.com", i))
 		if i%2 == 0 {
-			e.okUntil = time.Now().Add(-time.Minute) // expired
+			e.okUntil = time.Now().Add(-time.Minute) // просрочен
 		} else {
 			e.okUntil = time.Now().Add(time.Hour)
 		}
@@ -27,29 +27,16 @@ func TestRouterCacheBounded(t *testing.T) {
 
 func TestDoHCacheBounded(t *testing.T) {
 	d := NewDoH(nil)
-	d.mu.Lock()
+	now := time.Now()
 	for i := 0; i < maxDNSCache+500; i++ {
 		host := fmt.Sprintf("h%d.example.com", i)
-		now := time.Now()
-		if len(d.cache) >= maxDNSCache {
-			for k, v := range d.cache {
-				if now.After(v.exp) {
-					delete(d.cache, k)
-				}
-			}
-			for k := range d.cache {
-				if len(d.cache) < maxDNSCache {
-					break
-				}
-				delete(d.cache, k)
-			}
-		}
 		exp := now.Add(time.Hour)
 		if i%2 == 0 {
 			exp = now.Add(-time.Minute)
 		}
-		d.cache[host] = dnsEntry{ips: []net.IP{net.IPv4(1, 2, 3, 4)}, exp: exp}
+		d.putCache(host, []net.IP{net.IPv4(1, 2, 3, 4)}, exp)
 	}
+	d.mu.Lock()
 	n := len(d.cache)
 	d.mu.Unlock()
 	if n > maxDNSCache {

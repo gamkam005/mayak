@@ -138,8 +138,11 @@ func setupTraffic(o trafficOpts, rt *route.Router, logf func(string, ...any)) ma
 		o.Routes = defaultRoutesPath()
 	}
 	store, err := traffic.OpenStore(o.Routes)
-	if err != nil {
-		logf("трафик: %v — начинаю с пустого списка", err)
+	// H-09: при ошибке чтения/разбора user-routes.json не запускаем удаляющую синхронизацию
+	// с MikroTik, чтобы временный сбой диска или битый JSON не стёр маршруты mayak-user.
+	loadErr := err != nil
+	if loadErr {
+		logf("трафик: ошибка чтения %s (%v) — автосинхронизация с роутером приостановлена до исправления файла", o.Routes, err)
 	}
 	ensurePassFile(o, logf)
 	addr := resolveAPIAddr(o)
@@ -184,6 +187,9 @@ func setupTraffic(o trafficOpts, rt *route.Router, logf func(string, ...any)) ma
 				case <-retry.C:
 				}
 				time.Sleep(300 * time.Millisecond) // склеить пачку нажатий
+				if loadErr {
+					continue
+				}
 				res, err := rr.Sync(store.List())
 				msg := ""
 				switch {

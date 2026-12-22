@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mayak/internal/asn"
@@ -92,6 +93,9 @@ func (p *Pool) verify(id string, n *Node, cause error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.verifying, id)
+	if p.nodes[id] == nil {
+		return
+	}
 	p.verified[id] = time.Now()
 	old := p.res[id]
 	if r.OK {
@@ -174,8 +178,15 @@ func (p *Pool) Handle(conn net.Conn, target string) {
 		p.Kick()
 		return
 	}
-	// контекст живёт всё соединение: отмена в Xray рвёт поток
-	up, err := e.Dial(context.Background(), target)
+	// H-04: управляемый контекст на всё соединение, idle-таймаут и ограниченное
+	// ожидание второй стороны после EOF, чтобы обрыв WAN не вешал горутины и FD.
+	const (
+		handleIdleTimeout = 5 * time.Minute
+		halfCloseGrace    = 5 * time.Second
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	up, err := e.DialProbe(ctx, target)
 	if err != nil {
 		p.fail(id, err)
 		return
@@ -183,20 +194,27 @@ func (p *Pool) Handle(conn net.Conn, target string) {
 	defer up.Close()
 	var got int64
 	var wg sync.WaitGroup
+	var upClosing, connClosing atomic.Bool
+	closeAfter := func(c net.Conn, flag *atomic.Bool) {
+		flag.Store(true)
+		_ = c.SetReadDeadline(time.Now().Add(halfCloseGrace))
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(up, conn)
+		_, _ = copyIdle(up, conn, handleIdleTimeout, halfCloseGrace, &connClosing)
 		if cw, ok := up.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		closeAfter(up, &upClosing)
 	}()
-	got, err = io.Copy(conn, up)
+	got, err = copyIdle(conn, up, handleIdleTimeout, halfCloseGrace, &upClosing)
 	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()
 	} else {
 		_ = conn.Close()
 	}
+	closeAfter(conn, &connClosing)
 	wg.Wait()
 	if got > 0 {
 		p.good(id)
@@ -231,7 +249,7 @@ func (p *Pool) Run(ctx context.Context, firstDelay time.Duration) {
 		case <-time.After(firstDelay):
 		case <-p.kick:
 		}
-		_ = p.Check(ctx, false)
+		_ = p.check(ctx, false, true)
 	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -241,7 +259,10 @@ func (p *Pool) Run(ctx context.Context, firstDelay time.Duration) {
 			p.closeAll()
 			return
 		case <-p.kick:
-			if time.Since(p.lastRun) > 20*time.Second {
+			p.mu.Lock()
+			lastRun := p.lastRun
+			p.mu.Unlock()
+			if time.Since(lastRun) > 20*time.Second {
 				_ = p.Check(ctx, false)
 			}
 		case <-t.C:
@@ -481,4 +502,35 @@ func (p *Pool) Links() []string {
 		}
 	}
 	return out
+}
+
+// copyIdle — копирует поток с обновлением дедлайна простоя при каждом прогрессе.
+func copyIdle(dst, src net.Conn, idle, grace time.Duration, closing *atomic.Bool) (int64, error) {
+	buf := make([]byte, 32<<10)
+	var total int64
+	for {
+		d := idle
+		if closing != nil && closing.Load() {
+			d = grace
+		}
+		_ = src.SetReadDeadline(time.Now().Add(d))
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			_ = dst.SetWriteDeadline(time.Now().Add(idle))
+			w, werr := dst.Write(buf[:n])
+			total += int64(w)
+			if werr != nil {
+				return total, werr
+			}
+			if w != n {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return total, nil
+			}
+			return total, rerr
+		}
+	}
 }

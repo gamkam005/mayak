@@ -32,16 +32,18 @@ func tcpPing(ctx context.Context, addr string, timeout time.Duration) (time.Dura
 
 // probe — запрос testURL через движок; возвращает время до ответа.
 func probe(ctx context.Context, e *Engine, testURL string, timeout time.Duration) (time.Duration, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	tr := &http.Transport{
-		DialContext:       func(ctx context.Context, _, addr string) (net.Conn, error) { return e.DialProbe(ctx, addr) },
+		// Передаём reqCtx напрямую: net/http.Transport оборачивает аргумент DialContext
+		// в context.WithoutCancel, что иначе обнуляет таймаут внутри Xray (H-03).
+		DialContext:       func(_ context.Context, _, addr string) (net.Conn, error) { return e.DialProbe(reqCtx, addr) },
 		DisableKeepAlives: true, ResponseHeaderTimeout: timeout,
 	}
 	defer tr.CloseIdleConnections()
 	cl := &http.Client{Transport: tr, Timeout: timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, testURL, nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 	t := time.Now()
 	resp, err := cl.Do(req)
@@ -58,14 +60,14 @@ func probe(ctx context.Context, e *Engine, testURL string, timeout time.Duration
 
 // SpeedTest — скачать до limit байт через движок, Мбит/с.
 func SpeedTest(ctx context.Context, e *Engine, url string, limit int64, timeout time.Duration) (float64, int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	tr := &http.Transport{
-		DialContext:       func(ctx context.Context, _, addr string) (net.Conn, error) { return e.DialProbe(ctx, addr) },
+		DialContext:       func(_ context.Context, _, addr string) (net.Conn, error) { return e.DialProbe(reqCtx, addr) },
 		DisableKeepAlives: true, ForceAttemptHTTP2: false,
 	}
 	defer tr.CloseIdleConnections()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	t := time.Now()
 	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {

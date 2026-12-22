@@ -455,9 +455,17 @@ func (f *Feed) poll() {
 		}
 	}
 	// владелец IP и «уже добавлено»
-	var mine []Route
+	var mineDomains []string
+	var mineIPs ipSet
 	if f.Store != nil {
-		mine = f.Store.List()
+		for _, rt := range f.Store.List() {
+			switch rt.Kind {
+			case "domain":
+				mineDomains = append(mineDomains, rt.Value)
+			case "ip":
+				mineIPs.add(rt.Value)
+			}
+		}
 	}
 	for k, r := range f.rows {
 		if !seen[k] && now.Unix()-r.Last > 120 {
@@ -469,26 +477,22 @@ func (f *Feed) poll() {
 				r.Owner = in.Name
 			}
 		}
-		r.Mine = isMine(mine, r.Host, r.IP)
+		r.Mine = isMineCompiled(mineDomains, &mineIPs, r.Host, r.IP)
 	}
 	f.lastPoll = now
 }
 
-func isMine(rs []Route, host, ip string) bool {
-	h := strings.ToLower(host)
-	for _, rt := range rs {
-		switch rt.Kind {
-		case "domain":
-			if h != "" && (h == rt.Value || strings.HasSuffix(h, "."+rt.Value)) {
-				return true
-			}
-		case "ip":
-			s := &ipSet{}
-			s.add(rt.Value)
-			if ip != "" && s.has(ip) {
+func isMineCompiled(domains []string, ips *ipSet, host, ip string) bool {
+	if host != "" && len(domains) > 0 {
+		h := strings.ToLower(host)
+		for _, d := range domains {
+			if h == d || strings.HasSuffix(h, "."+d) {
 				return true
 			}
 		}
+	}
+	if ip != "" && ips != nil && ips.has(ip) {
+		return true
 	}
 	return false
 }

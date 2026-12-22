@@ -46,6 +46,11 @@
     :if ($k = "memory-high") do={ /container set $new memory-high=$v }
   }
 }
+# переносим memory-max, если свойство поддерживается текущей версией RouterOS и задано на старом контейнере (M-09)
+:do {
+  :local mmax [/container get $cur memory-max]
+  :if ([:len [:tostr $mmax]] > 0) do={ /container set $new memory-max=$mmax }
+} on-error={}
 :put ("mayak-upgrade: распаковка " . $image . " в " . $root . " …")
 :local n 0
 :while ([:len [/container find where name=($ct . "-new") stopped]] = 0 && $n < 120) do={ :delay 2s; :set n ($n + 1) }

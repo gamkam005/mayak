@@ -20,6 +20,7 @@ ENV = [
     "MAYAK_NOUPDATE=true",
     "MAYAK_SUB_STATE=/data/subs",
     "MAYAK_REDIRECT=0.0.0.0:8443",
+    "GOMEMLIMIT=300MiB",
 ]
 
 

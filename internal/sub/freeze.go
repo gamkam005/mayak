@@ -102,7 +102,8 @@ func dlTest(ctx context.Context, dial func(ctx context.Context, addr string) (ne
 		}
 	}()
 	tr := &http.Transport{
-		DialContext:       func(ctx context.Context, _, addr string) (net.Conn, error) { return dial(ctx, addr) },
+		// Передаём внешний ctx (с таймаутом и stall-сторожем), а не WithoutCancel из Transport (H-03).
+		DialContext:       func(_ context.Context, _, addr string) (net.Conn, error) { return dial(ctx, addr) },
 		DisableKeepAlives: true, ForceAttemptHTTP2: false, TLSHandshakeTimeout: timeout,
 	}
 	defer tr.CloseIdleConnections()

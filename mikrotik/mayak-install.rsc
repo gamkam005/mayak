@@ -29,7 +29,8 @@
 /container mounts add list=mayak src=/mayak-data dst=/data comment=mayak
 /container envs add list=mayak key=MAYAK_SUBS value=$subs comment=mayak
 /container envs add list=mayak key=MAYAK_ROUTE value=$route comment=mayak
-/container add name=mayak file=$image interface=veth-mayak root-dir=/mayak-root mountlists=mayak envlists=mayak dns=172.17.0.1 logging=yes start-on-boot=yes memory-high=200M restart-policy=on-failure restart-interval=10s comment=mayak
+/container envs add list=mayak key=GOMEMLIMIT value="300MiB" comment=mayak
+/container add name=mayak file=$image interface=veth-mayak root-dir=/mayak-root mountlists=mayak envlists=mayak dns=172.17.0.1 logging=yes start-on-boot=yes memory-high=384M restart-policy=on-failure restart-interval=10s comment=mayak
 
 :local n 0
 :while ([:len [/container find where name="mayak" stopped]] = 0 && $n < 90) do={ :delay 2s; :set n ($n + 1) }

@@ -262,6 +262,7 @@ func (p *Pool) remapLocked(old map[string]*Node) {
 			delete(p.verified, id)
 		}
 	}
+	p.cleanRemovedSourcesLocked()
 	// движки со старыми настройками закрыть
 	for id, e := range p.engines {
 		if p.nodes[id] == nil {

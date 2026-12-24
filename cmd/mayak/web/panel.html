@@ -58,6 +58,17 @@ pre#log{white-space:pre-wrap;word-break:break-word;font:12px ui-monospace,Consol
 .mine{color:var(--acc);font-size:12px}
 .my li{display:flex;align-items:center;gap:8px;border-top:1px solid var(--line);padding:6px 2px}
 .my li span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* ---- Маршруты через МАЯК ---- */
+.rl{list-style:none;margin:0;padding:0;max-height:60vh;overflow:auto}
+.rl li{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;border-top:1px solid var(--line);padding:6px 2px}
+.rl li.ed{background:#1b2a4a;border-radius:8px;padding:8px}
+.rl .ic{width:18px;text-align:center;flex:none}
+.rl .v{flex:1 1 160px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}
+.rl .nt{flex:1 1 100%;padding-left:26px;font-size:12px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rl .ac{display:flex;gap:4px;flex:none;margin-left:auto}
+.radd{display:flex;flex-wrap:wrap;gap:6px}.radd input[type=text]{flex:1 1 220px;width:auto;min-width:0}.radd .btn{flex:none}
+.rl li.ed .radd{width:100%}
+@media (max-width:640px){.radd .btn{flex:1 1 100%}.rl .ac{flex:1 1 100%;justify-content:flex-end;margin-left:0}}
 @media (max-width:520px){header{padding:8px 10px}nav{padding:6px 10px;gap:4px}nav button{padding:6px 9px}main{padding:0 10px 20px}.card{padding:10px}}
 </style></head><body>
 <header><b>🗼 МАЯК</b><span class="mut">трафик, серверы, подписки</span><div class="sp"></div>
@@ -126,6 +137,21 @@ pre#log{white-space:pre-wrap;word-break:break-word;font:12px ui-monospace,Consol
   <label class="ch" style="margin-top:10px"><input type="checkbox" id="honor"> <span>Слушать подписку: если она просит обновляться чаще (заголовок <code>profile-update-interval</code>), качать так, как она просит, но не чаще раза в 15 минут.</span></label>
   <div class="row" style="margin-top:8px"><button class="btn pri" onclick="save()">Сохранить и применить</button></div>
   <div class="hint" id="eff"></div></div>
+ <div class="card" id="rt-card">
+  <div class="row" style="justify-content:space-between"><h3 style="margin:0">Маршруты через МАЯК <span class="mut" id="rtn" style="font-weight:400"></span></h3>
+   <div class="row"><button class="btn sm" onclick="rtLoad()">Обновить</button><button class="btn sm" id="rtreset" onclick="rtReset()">Сбросить базовый список</button></div></div>
+  <div class="hint" id="rthint">Всё, что идёт через МАЯК: базовый список и свои добавления (домены — вместе с поддоменами). Изменения применяются сразу.</div>
+  <div class="notice" id="rtwarn" hidden></div>
+  <div class="radd"><input type="text" id="rtval" placeholder="домен или IP/подсеть: example.com, 1.2.3.0/24" autocomplete="off" autocapitalize="off">
+   <input type="text" id="rtnote" placeholder="комментарий (необязательно)" maxlength="80" autocomplete="off">
+   <button class="btn pri" onclick="rtAdd()">Добавить</button></div>
+  <div class="tbar" style="position:static;grid-template-columns:1fr;margin-top:8px">
+   <input type="text" id="rtq" placeholder="поиск по значению или комментарию" autocomplete="off">
+   <div class="tg" id="rtf"><span class="chip on" data-f="all">Все</span><span class="chip" data-f="user">Свои</span><span class="chip" data-f="base">Базовые</span><span class="chip" data-f="domain">Домены</span><span class="chip" data-f="ip">IP</span></div>
+  </div>
+  <div class="tstat" id="rtstat"></div>
+  <ul class="rl" id="rtlist"><li class="mut">загрузка…</li></ul>
+ </div>
  <div class="card" id="pw-card" hidden><h3>Пароль панели</h3>
   <div class="hint">Сменённый пароль сохраняется на диске и не сбрасывается при перезагрузке контейнера или роутера (имеет приоритет над <code>MAYAK_UI_PASS</code> и <code>ui.pass</code>).</div>
   <form id="pw-form" onsubmit="changePassword(event)">
@@ -160,7 +186,7 @@ async function act(path){try{const r=await api(path,{method:'POST'});const j=awa
 async function logout(){await api('/logout',{method:'POST'}).catch(()=>{});location='/login'}
 const dur=s=>s?String(s).replace(/(\d)m0s$/,'$1m').replace(/(\d)h0m$/,'$1h').replace(/^0s$/,'—'):'';
 function ago(t){if(!t||t.startsWith('0001'))return'—';const s=(Date.now()-new Date(t))/1000;if(s<60)return Math.max(0,s|0)+' с назад';if(s<3600)return(s/60|0)+' мин назад';if(s<86400)return(s/3600|0)+' ч назад';return(s/86400|0)+' д назад'}
-document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;history.replaceState(null,'','#'+tab);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id==='t-'+tab));if(tab==='subs'||tab==='cfg')loadCfg();tick()});
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;if(tab==='cfg')rtLoad();history.replaceState(null,'','#'+tab);document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id==='t-'+tab));if(tab==='subs'||tab==='cfg')loadCfg();tick()});
 $('onlyAlive').onchange=()=>render();$('onlyWork').onchange=()=>render();
 const ST={working:['ok','качает'],slow:['warn','медленно'],frozen:['bad','заморожен'],reachable:['mut','отвечает'],dead:['bad','мёртв']};
 const kb=b=>b>=1048576?(b/1048576).toFixed(1)+' МБ':b>=1024?Math.round(b/1024)+' КБ':(b||0)+' Б';
@@ -235,6 +261,38 @@ async function tRoute(op,kind,value,note){try{const r=await api('/api/traffic/ro
  const j=await r.json().catch(()=>({}));if(!r.ok||!j.ok){msg(j.err||('ошибка '+r.status));return false}
  msg(op==='add'?`через МАЯК: ${j.route.value}${j.route.kind==='domain'?' и поддомены':''}`+(j.router?'':' (только внутри МАЯКа — API роутера не настроен)'):(j.found?'убрано: '+value:'не найдено'),true);
  if(T){T.routes=j.routes||T.routes}tOpen='';renderTraffic();setTimeout(loadTraffic,800);return true}catch(e){msg(String(e.message||e));return false}}
+// ---------- Маршруты через МАЯК (Настройки) ----------
+let RL=null,rtF='all',rtEdit=null;
+document.querySelectorAll('#rtf .chip').forEach(c=>c.onclick=()=>{rtF=c.dataset.f;document.querySelectorAll('#rtf .chip').forEach(x=>x.classList.toggle('on',x===c));rtRender()});
+$('rtq').oninput=()=>rtRender();
+$('rtval').onkeydown=e=>{if(e.key==='Enter')rtAdd()};$('rtnote').onkeydown=e=>{if(e.key==='Enter')rtAdd()};
+async function rtLoad(){try{const r=await api('/api/routes/list');const j=await r.json();if(!r.ok||!j.ok){$('rtlist').innerHTML=`<li class="bad">${esc(j.err||('ошибка '+r.status))}</li>`;return}RL=j.list;rtRender()}catch(e){}}
+function rtRender(){if(!RL)return;const es=RL.entries||[],c=RL.counts||{};
+ $('rtn').textContent=`(${es.length})`;
+ const w=$('rtwarn');w.hidden=!RL.warning;w.textContent=RL.warning?'⚠ '+RL.warning:'';
+ $('rtreset').hidden=!RL.can_reset;
+ const pl={merlin:'Asuswrt-Merlin: sites.txt (базовый), user-sites.txt и user-routes.json (свои)',mikrotik:'MikroTik: mayak-dst (базовый), mayak-user и user-routes.json (свои)',local:'«Мои добавления» из user-routes.json'}[RL.platform]||'';
+ $('rthint').textContent='Всё, что идёт через МАЯК: базовый список и свои добавления (домены — вместе с поддоменами). Изменения применяются сразу. '+pl+(RL.base_saved?'. Эталон базового списка сохранён.':'.');
+ const q=$('rtq').value.trim().toLowerCase();
+ const rows=es.filter(e=>(rtF==='all'||e.source===rtF||e.kind===rtF)&&(!q||(e.value||'').toLowerCase().includes(q)||(e.note||'').toLowerCase().includes(q)));
+ $('rtstat').innerHTML=`показано <b>${rows.length}</b> из <b>${es.length}</b> · своих <b>${c.user||0}</b> · базовых <b>${c.base||0}</b> · доменов <b>${c.domains||0}</b> · IP/подсетей <b>${c.ips||0}</b>`;
+ $('rtlist').innerHTML=rows.map(e=>{const k=esc(e.kind)+'|'+esc(e.value);
+  if(rtEdit===e.kind+'|'+e.value)return `<li class="ed" data-k="${k}"><div class="radd"><input type="text" class="ev" value="${esc(e.value)}" autocomplete="off" autocapitalize="off"><input type="text" class="en" value="${esc(e.note&&e.note!=='базовый список'?e.note:'')}" placeholder="комментарий" maxlength="80" autocomplete="off"><div class="row"><button class="btn pri sm" data-a="save">Сохранить</button><button class="btn sm" data-a="cancel">Отмена</button></div></div></li>`;
+  return `<li data-k="${k}"><span class="ic">${e.kind==='domain'?'🌐':'#'}</span><span class="v" title="${esc(e.value)}">${esc(e.value)}${e.kind==='domain'?' <span class="mut">и поддомены</span>':''}${e.applied===false?' <span class="warn" title="есть только в user-routes.json и не попало в списки роутера">не применяется</span>':''}</span>
+   <span class="bd ${e.source==='base'?'base':'user'}">${e.source==='base'?'Базовый':'Свой'}</span>
+   <span class="ac"><button class="btn sm" data-a="edit">Изменить</button><button class="btn sm" data-a="del">Удалить</button></span>
+   ${e.note?`<span class="nt">${esc(e.note)}</span>`:''}</li>`}).join('')||`<li class="mut">${es.length?'ничего не подходит под фильтр':'список пуст'}</li>`}
+$('rtlist').onclick=async e=>{const b=e.target.closest('button[data-a]');if(!b)return;const li=b.closest('li[data-k]');const [kind,...rest]=li.dataset.k.split('|');const value=rest.join('|');
+ if(b.dataset.a==='edit'){rtEdit=kind+'|'+value;rtRender();const i=li.querySelector('.ev')||$('rtlist').querySelector('.ev');if(i)i.focus();return}
+ if(b.dataset.a==='cancel'){rtEdit=null;rtRender();return}
+ if(b.dataset.a==='save'){const nv=li.querySelector('.ev').value.trim(),nn=li.querySelector('.en').value.trim();if(!nv)return;await rtPost('/api/routes/edit',{kind,value,new_value:nv,note:nn})&&(rtEdit=null);rtRender();return}
+ if(b.dataset.a==='del'){const x=(RL.entries||[]).find(y=>y.kind===kind&&y.value===value);if(!confirm(`Удалить ${value} из маршрутов через МАЯК?${x&&x.source==='base'?'\nЭто запись базового списка; вернуть её можно кнопкой «Сбросить базовый список».':''}`))return;await rtPost('/api/routes/delete',{kind,value})}};
+$('rtlist').onkeydown=e=>{if(e.key==='Enter'){const b=$('rtlist').querySelector('button[data-a=save]');if(b)b.click()}if(e.key==='Escape'){rtEdit=null;rtRender()}};
+async function rtPost(path,body){try{const r=await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});const j=await r.json().catch(()=>({}));
+ if(!r.ok||!j.ok){msg(j.err||('ошибка '+r.status));return false}if(j.list)RL=j.list;rtRender();msg(j.msg||'готово',true);return true}catch(e){msg(String(e.message||e));return false}}
+async function rtAdd(){const v=$('rtval').value.trim();if(!v)return;if(await rtPost('/api/routes/add',{value:v,note:$('rtnote').value.trim()})){$('rtval').value='';$('rtnote').value=''}}
+async function rtReset(){if(!confirm('Вернуть базовый список к исходному состоянию? Свои добавления останутся.'))return;await rtPost('/api/routes/reset_base',{})}
+
 let tickN=0;
 async function tick(){try{if(tab==='traffic'){await loadTraffic();return}
  if(tab==='nodes'||tab==='subs'){const r=await api('/api/subs?all=1');if(r.ok){snap=await r.json();render()}}
@@ -280,5 +338,5 @@ async function changePassword(ev){ev.preventDefault();const cur=$('pw-cur').valu
 function copyLog(){navigator.clipboard?.writeText($('log').textContent).then(()=>msg('скопировано',true),()=>msg('не удалось скопировать'))}
 (async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin'});if(r.status===401){location='/login';return}const j=await r.json();CSRF=j.csrf||'';$('logout').hidden=!j.auth;$('pw-card').hidden=!j.auth;if(j.hash_file)$('pw-path').textContent='Файл хэша: '+j.hash_file+' (для аварийного сброса удалите этот файл и перезапустите МАЯК).'}catch(e){}
  fetch('/api/stats',{credentials:'same-origin'}).then(r=>r.json()).then(j=>{if(j&&j.profile&&j.profile.name!=='direct')$('dash').hidden=false}).catch(()=>{});
- const h=location.hash.slice(1);const hb=document.querySelector(`nav button[data-t="${h}"]`);if(hb)hb.click();else tick();setInterval(tick,3000)})();
+ const h=location.hash.slice(1);if(h==='cfg')rtLoad();const hb=document.querySelector(`nav button[data-t="${h}"]`);if(hb)hb.click();else tick();setInterval(tick,3000)})();
 </script></body></html>

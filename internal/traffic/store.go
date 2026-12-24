@@ -211,3 +211,67 @@ func TunnelHosts(rs []Route) []string {
 	}
 	return out
 }
+
+// Path — путь к файлу хранилища.
+func (s *Store) Path() string { return s.path }
+
+// Replace заменяет запись oldKind/oldValue на newKind/newValue с комментарием note.
+// Если запись с новым значением уже есть (другая) — ошибка. Возвращает новую запись и признак, что старая нашлась.
+func (s *Store) Replace(oldKind, oldValue, newKind, newValue, note string) (Route, bool, error) {
+	ok, ov, err := Normalize(oldKind, oldValue)
+	if err != nil {
+		return Route{}, false, err
+	}
+	nk, nv, err := Normalize(newKind, newValue)
+	if err != nil {
+		return Route{}, false, err
+	}
+	s.mu.Lock()
+	idx := -1
+	for i, r := range s.routes {
+		if r.Kind == ok && r.Value == ov {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return Route{}, false, nil
+	}
+	for i, r := range s.routes {
+		if i != idx && r.Kind == nk && r.Value == nv {
+			s.mu.Unlock()
+			return Route{}, true, fmt.Errorf("%s уже есть в списке", nv)
+		}
+	}
+	nr := s.routes[idx]
+	nr.Kind, nr.Value, nr.Note = nk, nv, note
+	s.routes[idx] = nr
+	err = s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return nr, true, fmt.Errorf("не удалось сохранить %s: %w", s.path, err)
+	}
+	s.changed()
+	return nr, true, nil
+}
+
+// SetNote меняет комментарий записи (найдена ли).
+func (s *Store) SetNote(kind, value, note string) (bool, error) {
+	k, v, err := Normalize(kind, value)
+	if err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	found := false
+	for i, r := range s.routes {
+		if r.Kind == k && r.Value == v {
+			s.routes[i].Note = note
+			found = true
+		}
+	}
+	if found {
+		err = s.saveLocked()
+	}
+	s.mu.Unlock()
+	return found, err
+}

@@ -301,7 +301,11 @@ func runClient(args []string, auto bool) int {
 	for p, h := range panelAPI(*subFile, extraSubs, defCfg, ring, func() error { applySubsFile(ch, *subFile, extraSubs, defCfg); return nil }) {
 		handlers[p] = h
 	}
-	for p, h := range setupTraffic(tro, rt, logger.Printf) {
+	th, tenv := setupTrafficEnv(tro, rt, logger.Printf)
+	for p, h := range setupRoutes(tenv, logger.Printf) {
+		handlers[p] = h
+	}
+	for p, h := range th {
 		handlers[p] = h
 	}
 

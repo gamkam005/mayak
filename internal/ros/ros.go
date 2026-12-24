@@ -40,6 +40,7 @@ var allowed = map[string]bool{
 	"/ip/firewall/address-list/print":  false,
 	"/ip/firewall/address-list/add":    true,
 	"/ip/firewall/address-list/remove": true,
+	"/ip/firewall/address-list/set":    true,
 	"/ip/dns/static/print":             false,
 	"/ip/dns/static/add":               true,
 	"/ip/dns/static/remove":            true,

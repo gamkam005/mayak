@@ -134,6 +134,20 @@ func defaultRoutesPath() string {
 
 // setupTraffic — вкладка «Трафик»: хранилище, синхронизация с роутером, ручки API.
 func setupTraffic(o trafficOpts, rt *route.Router, logf func(string, ...any)) map[string]http.HandlerFunc {
+	h, _ := setupTrafficEnv(o, rt, logf)
+	return h
+}
+
+// trafficEnv — то, что вкладка «Трафик» отдаёт разделу «Маршруты через МАЯК» в настройках.
+type trafficEnv struct {
+	store   *traffic.Store
+	rr      *traffic.Router
+	loadErr bool
+	dir     string
+	kick    func()
+}
+
+func setupTrafficEnv(o trafficOpts, rt *route.Router, logf func(string, ...any)) (map[string]http.HandlerFunc, *trafficEnv) {
 	if o.Routes == "" {
 		o.Routes = defaultRoutesPath()
 	}
@@ -238,7 +252,7 @@ func setupTraffic(o trafficOpts, rt *route.Router, logf func(string, ...any)) ma
 			}
 		}()
 	}
-	return map[string]http.HandlerFunc{
+	h := map[string]http.HandlerFunc{
 		"/api/traffic": func(w http.ResponseWriter, r *http.Request) {
 			writeJS(w, http.StatusOK, feed.Snapshot())
 		},
@@ -289,4 +303,12 @@ func setupTraffic(o trafficOpts, rt *route.Router, logf func(string, ...any)) ma
 			writeJS(w, http.StatusOK, out)
 		},
 	}
+	env := &trafficEnv{store: store, rr: rr, loadErr: loadErr, dir: filepath.Dir(o.Routes)}
+	env.kick = func() {
+		select {
+		case kick <- struct{}{}:
+		default:
+		}
+	}
+	return h, env
 }
